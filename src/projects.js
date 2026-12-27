@@ -1,3 +1,17 @@
+const nameHint = "Enter a project name of up to 100 characters.";
+
+// Only translate known operation failures. Transport errors can contain private details.
+function guidance(error) {
+  switch (error?.message) {
+    case "Invalid name": return nameHint;
+    case "Projects changed. Reload and try again.": return "Projects changed. Reload and try again.";
+    case "Access denied": return "You don’t have access to this action. Reload to check your permissions.";
+    case "Project unavailable": return "Project unavailable. Reload your projects.";
+    case "Saved Design unavailable": return "Saved Design unavailable. Reopen the design.";
+    case "Resource unavailable": return "Resource unavailable. Reload to check your access.";
+  }
+}
+
 // Bind to a request-scoped port. Opening returns identity only. The owner
 // must authorize its own view or action again when handling resource-open.
 export function mountProjects(root, port, selected) {
@@ -39,10 +53,7 @@ async function mount(root, port, attach, saved = false) {
       name.textContent = project.name;
       section.append(name);
       if (attach) {
-        section.append(button("Add to project", async () => {
-          await attach(project.id);
-          status.textContent = "Added to " + project.name;
-        }, saved));
+        section.append(button("Add to project", () => attach(project.id), saved));
       }
       for (const ref of project.resources) {
         const row = document.createElement("div");
@@ -51,10 +62,7 @@ async function mount(root, port, attach, saved = false) {
           const detail = await port.open(project.id, ref);
           if (!root.contains(view)) return;
           root.dispatchEvent(new CustomEvent("resource-open", { detail }));
-        }), button("Remove from project", async () => {
-          await port.remove(project.id, ref);
-          status.textContent = kind + " removed from this project only.";
-        }));
+        }), button("Remove from project", () => port.remove(project.id, ref)));
         section.append(row);
       }
       list.append(section);
@@ -69,13 +77,14 @@ async function mount(root, port, attach, saved = false) {
       await action();
       retryLink = false;
       await refresh();
-    } catch {
+    } catch (error) {
       list.replaceChildren();
-      if (retryLink) {
+      const message = guidance(error);
+      if (retryLink && !message) {
         status.textContent = "Link unconfirmed. Retry without saving the draft again.";
         list.append(button("Retry link", action, true));
       } else {
-        status.textContent = "Projects unavailable or changed. Reload to check your access.";
+        status.textContent = message ?? "Projects unavailable. Reload and try again.";
       }
       list.append(button("Reload projects", () => {}));
     } finally {
@@ -85,8 +94,14 @@ async function mount(root, port, attach, saved = false) {
 
   form.onsubmit = event => {
     event.preventDefault();
+    const name = input.value.trim();
+    if (!name || name.length > 100) {
+      status.textContent = nameHint;
+      input.focus();
+      return;
+    }
     run(async () => {
-      await port.create(input.value);
+      await port.create(name);
       form.reset();
     });
   };
