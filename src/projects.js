@@ -62,6 +62,7 @@ async function mount(root, port, attach, saved = false) {
   const status = view.querySelector("[role=status]");
   const list = view.querySelector("div");
   const canDownload = typeof port.download === "function";
+  let refreshGen = 0;
 
   function button(label, action, retryLink = false) {
     const control = document.createElement("button");
@@ -72,9 +73,11 @@ async function mount(root, port, attach, saved = false) {
   }
 
   async function refresh() {
+    const gen = ++refreshGen;
     const projects = await port.list();
-    if (!root.contains(view)) return;
+    if (!root.contains(view) || gen !== refreshGen) return;
     const sections = [];
+    const pendingMeta = [];
     for (const project of projects) {
       const section = document.createElement("section");
       const name = document.createElement("h3");
@@ -91,26 +94,31 @@ async function mount(root, port, attach, saved = false) {
           if (!root.contains(view)) return;
           root.dispatchEvent(new CustomEvent("resource-open", { detail }));
         }));
-        if (canDownload) {
+        if (canDownload && ref.kind === "design") {
           row.append(button("Download design", () => port.download(project.id, ref)));
         }
         row.append(button("Remove from project", () => port.remove(project.id, ref)));
-        const info = await readMeta(port, project.id, ref);
-        if (!root.contains(view)) return;
-        const summary = info ? formatMeta(info) : "";
-        if (summary) {
-          const meta = document.createElement("p");
-          meta.setAttribute("data-resource-meta", "");
-          if (info.state === "sleeping" || info.state === "awake") meta.dataset.state = info.state;
-          if (info.unconfirmed === true) meta.dataset.unconfirmed = "true";
-          meta.textContent = summary;
-          row.append(meta);
+        if (typeof port.describe === "function") {
+          pendingMeta.push({ projectId: project.id, ref, row });
         }
         section.append(row);
       }
       sections.push(section);
     }
     list.replaceChildren(...sections);
+    for (const { projectId, ref, row } of pendingMeta) {
+      void readMeta(port, projectId, ref).then(info => {
+        if (!root.contains(view) || gen !== refreshGen || !list.contains(row)) return;
+        const summary = info ? formatMeta(info) : "";
+        if (!summary) return;
+        const meta = document.createElement("p");
+        meta.setAttribute("data-resource-meta", "");
+        if (info.state === "sleeping" || info.state === "awake") meta.dataset.state = info.state;
+        if (info.unconfirmed === true) meta.dataset.unconfirmed = "true";
+        meta.textContent = summary;
+        row.append(meta);
+      });
+    }
   }
 
   async function run(action, retryLink = false) {
@@ -127,6 +135,7 @@ async function mount(root, port, attach, saved = false) {
         status.textContent = message;
         return;
       }
+      refreshGen++;
       list.replaceChildren();
       if (retryLink && !message) {
         status.textContent = "Link unconfirmed. Retry without saving the draft again.";

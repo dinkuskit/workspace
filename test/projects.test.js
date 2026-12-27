@@ -217,11 +217,15 @@ test("sleeping preview and unconfirmed save keep the receipt and download visibl
   const tab = await browser.newPage({ viewport: { width: 360, height: 760 }, hasTouch: true, isMobile: true });
   tab.setDefaultTimeout(5000);
   const design = { v: 1, storeId: "shop", owner: "canvas", kind: "design", id: "home", revision: "rev-0002" };
+  const coupon = { v: 1, storeId: "shop", owner: "coupons", kind: "coupon", id: "summer" };
   let row;
-  let downloaded = 0;
+  const downloadedRefs = [];
   let meta = { state: "sleeping", receipt: "v2 · rcpt-42", unconfirmed: false };
+  let holdDescribe = false;
+  const pendingResolvers = [];
   const bind = () => workspace({
-    storeId: "shop", authorize: () => true, resolve: ref => ref.revision === design.revision,
+    storeId: "shop", authorize: () => true,
+    resolve: ref => (ref.kind === "design" && ref.revision === design.revision) || (ref.kind === "coupon" && ref.id === coupon.id),
     storage: {
       getVersioned: () => structuredClone(row),
       compareAndSet(key, rev, value) {
@@ -234,11 +238,16 @@ test("sleeping preview and unconfirmed save keep the receipt and download visibl
   const base = bind();
   const projectId = await base.create("Seasonal launch");
   await base.add(projectId, design);
+  await base.add(projectId, coupon);
 
   await tab.exposeFunction("listProjects", () => bind().list());
-  await tab.exposeFunction("describeResource", (id, ref) => (id === projectId && ref.revision === design.revision ? meta : null));
+  await tab.exposeFunction("describeResource", (id, ref) => {
+    if (id !== projectId || ref.kind !== "design" || ref.revision !== design.revision) return null;
+    if (holdDescribe) return new Promise(resolve => pendingResolvers.push(resolve));
+    return meta;
+  });
   await tab.exposeFunction("downloadResource", (id, ref) => {
-    if (id === projectId && ref.revision === design.revision) downloaded++;
+    downloadedRefs.push({ id, ref });
   });
   await tab.exposeFunction("openResource", () => {
     throw new Error(meta.unconfirmed ? "Save unconfirmed" : "Preview sleeping");
@@ -262,11 +271,23 @@ test("sleeping preview and unconfirmed save keep the receipt and download visibl
 
   // Backwards compatibility when describe and download are omitted
   await tab.getByRole("button", { name: "Design · rev-0002" }).waitFor();
+  await tab.getByRole("button", { name: "Coupon · summer" }).waitFor();
   assert.equal(await tab.getByRole("button", { name: "Download design" }).count(), 0);
   assert.equal(await tab.locator("[data-resource-meta]").count(), 0);
 
-  // Sleeping preview keeps list, receipt, and download button visible and interactive
+  // Pending describe must not block rendering project controls or leaving view inert
+  holdDescribe = true;
   await tab.evaluate(() => window.mountRich());
+  await tab.getByRole("button", { name: "Design · rev-0002" }).waitFor();
+  await tab.getByRole("button", { name: "Coupon · summer" }).waitFor();
+  assert.equal(await tab.evaluate(() => document.querySelector("main > div").inert), false);
+  // Only Design row gets Download design; Coupon row does not
+  assert.equal(await tab.getByRole("button", { name: "Download design" }).count(), 1);
+  assert.equal(await tab.locator("[data-resource-meta]").count(), 0);
+  while (pendingResolvers.length) pendingResolvers.shift()(meta);
+  holdDescribe = false;
+
+  // Sleeping preview keeps list, receipt, and download button visible and interactive
   const metaNode = tab.locator("[data-resource-meta]");
   await metaNode.waitFor();
   assert.equal(await metaNode.innerText(), "Preview sleeping · Saved · v2 · rcpt-42");
@@ -277,7 +298,8 @@ test("sleeping preview and unconfirmed save keep the receipt and download visibl
   assert.equal(await tab.getByRole("button", { name: "Reload projects" }).count(), 0);
   await tab.getByRole("button", { name: "Download design" }).tap();
   await tab.waitForFunction(() => !document.querySelector("main > div").inert);
-  assert.equal(downloaded, 1);
+  assert.equal(downloadedRefs.length, 1);
+  assert.equal(downloadedRefs[0].ref.kind, "design");
   assert.ok(await tab.evaluate(() => document.body.scrollWidth <= innerWidth));
   await tab.screenshot({ path: "runs/sleeping-preview.png" });
 
@@ -293,6 +315,6 @@ test("sleeping preview and unconfirmed save keep the receipt and download visibl
   assert.match(await metaNode.innerText(), /Saved · v2 · rcpt-42/);
   await tab.getByRole("button", { name: "Download design" }).tap();
   await tab.waitForFunction(() => !document.querySelector("main > div").inert);
-  assert.equal(downloaded, 2);
+  assert.equal(downloadedRefs.length, 2);
   assert.ok(await tab.evaluate(() => document.body.scrollWidth <= innerWidth));
 });
