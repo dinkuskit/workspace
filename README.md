@@ -44,8 +44,48 @@ The optional saved Design picker starts after the merchant saves a draft. A fail
 
 The picker requires no direct dependency on Canvas or Pi. The host owns authentication, transport and receipt recovery.
 
+## Optional private Git history for Designs
+
+Template Store already uses Git for storefront code. Its ignore rules keep the running database and uploads out of source control. Leave them in place. To remember which version of that code belongs with a saved Design, a merchant host can record a checkpoint in a separate private Git repository. Merchants need no Git account or terminal.
+
+Each commit contains one small `project.json` with version, project ID, exact Design reference, template commit ID and a SHA-256 digest supplied by the host. The repository has one branch per store and project. Only identifiers and a digest go into the tree. Keep project names, rendered content, uploads, credentials and commerce data in their owning systems. Use opaque IDs and treat the repository as private.
+
+### Host setup
+
+This optional server import needs Node, a recent Git executable and persistent disk outside the preview. Use a trusted, service-owned bare repository with no remotes or other writers. For example, provision an empty directory outside the web root with `umask 077` and `git init --bare /private/data/project-history.git`. Never use the template checkout or an untrusted repository. The default Workspace and browser imports have no Git dependency. A standalone Cloudflare Worker cannot run this Node subprocess adapter.
+
+```js
+import { projectHistory } from "@dinkuskit/workspace/history";
+
+// Use the same trusted, request-scoped bindings as workspace().
+const history = projectHistory({
+  ...bindings, projectId, directory: privateRepository,
+  async inspect(design, projectId, pinnedTemplate) {
+    // Host functions verify access and retained immutable source and media.
+    const template = await retainedTemplate(design, pinnedTemplate);
+    const digest = await verifiedRenderDigest(projectId, design, template);
+    return { template, digest };
+  },
+});
+
+// Capture this when the editor begins, including null for a new history.
+const expected = await history.head();
+// After the owner confirms the save and the Design is linked in Workspace
+const saved = await history.save(linkedDesign, expected);
+// On a later request, bind a fresh history for that editor and project.
+const latest = await history.open();
+const earlier = latest?.previous ? await history.open(latest.previous) : null;
+```
+
+- Bind the project and repository on the server. Protect the action with the host's authenticated transport. Capture the original expected head for a retry. Never replace it with a new head after a conflict. Repeating the current version returns that checkpoint. A different concurrent save requires reopening.
+- `inspect` is required. Resolve the actual template commit that produced the render. On reopen, verify the requested full commit is still retained. Return its lowercase 40- or 64-character Git object ID and a lowercase SHA-256 digest of a stable representation including the immutable preview and its media bytes. Reject missing or unauthorized inputs. Exclude presence, permissions, expiring URLs and live placements. The host owns this verification. Git cannot validate external records by itself.
+- Opening is read-only. It resolves the latest or an ancestor on this project's branch and rechecks the link, current access and matching digest. Pass the authorized Design to its owner to render. Removing its link blocks reopening. A missing version stays unavailable. No fallback to the latest draft, publishing or automatic rollback occurs.
+- Keep the private Git repository, storefront commits, pinned EmDash revisions, Canvas records and media available and backed up. Git records **which version to open**. It cannot replace a lost database or missing media. Board moves stay in Canvas. Saving the Design, linking it and recording a checkpoint are separate steps. A failed checkpoint leaves the saved Design intact. Retry the checkpoint with identical inputs after checking the outcome.
+
 ## Verify
 
-Use Node from `.nvmrc`, run `npm ci --ignore-scripts`, `npx playwright install chromium` and `npm test`. The browser tests use disposable storage and an owner receipt double. They exercise an offline attempt, a lost link response, remounting on the phone and reopening on a laptop. Run `npm run model` with Java and `TLA2TOOLS_JAR` pointing at the verified TLC 1.7.4 jar from CI. The finite model explores membership, opening, revocation and unlinking in two projects. It checks that records survive and every open remains authorized.
+Install Git and use Node from `.nvmrc`. Run `npm ci --ignore-scripts`, `npx playwright install chromium` and `npm test`. The browser tests use disposable storage and an owner receipt double. They exercise an offline attempt, a lost link response, remounting on the phone and reopening on a laptop. Run `npm run model` with Java and `TLA2TOOLS_JAR` pointing at the verified TLC 1.7.4 jar from CI. The finite model explores membership, opening, revocation and unlinking in two projects. It checks that records survive and every open remains authorized.
+
+The history tests create disposable local Git repositories under `runs/`. They inspect actual trees and parent links, race two prepared saves, retry a lost acknowledgement and check revoked or missing resources. The bounded history model checks three advances, two editors and two versions with an atomic branch update. Authorization checks span separate systems and cannot be atomic with Git.
 
 Read the [DinkusKit vision](https://github.com/dinkuskit/.github/blob/main/VISION.md).
