@@ -1,4 +1,5 @@
 const nameHint = "Enter a project name of up to 100 characters.";
+const keepListErrors = new Set(["Preview sleeping", "Save unconfirmed"]);
 
 // Only translate known operation failures. Transport errors can contain private details.
 function guidance(error) {
@@ -9,7 +10,31 @@ function guidance(error) {
     case "Project unavailable": return "Project unavailable. Reload your projects.";
     case "Saved Design unavailable": return "Saved Design unavailable. Reopen the design.";
     case "Resource unavailable": return "Resource unavailable. Reload to check your access.";
+    case "Preview sleeping": return "Preview is sleeping. Your last confirmed save is still available.";
+    case "Save unconfirmed": return "Save was not confirmed. Your earlier confirmed save was kept.";
   }
+}
+
+async function readMeta(port, projectId, ref) {
+  if (typeof port.describe !== "function") return null;
+  try {
+    const info = await port.describe(projectId, ref);
+    return info && typeof info === "object" ? info : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatMeta(info) {
+  const parts = [];
+  if (info.state === "sleeping") parts.push("Preview sleeping");
+  else if (info.state === "awake") parts.push("Preview awake");
+  if (typeof info.receipt === "string") {
+    const receipt = info.receipt.trim().slice(0, 80);
+    if (receipt) parts.push("Saved · " + receipt);
+  }
+  if (info.unconfirmed === true) parts.push("Save unconfirmed");
+  return parts.join(" · ");
 }
 
 // Bind to a request-scoped port. Opening returns identity only. The owner
@@ -36,6 +61,7 @@ async function mount(root, port, attach, saved = false) {
   const input = form.querySelector("input");
   const status = view.querySelector("[role=status]");
   const list = view.querySelector("div");
+  const canDownload = typeof port.download === "function";
 
   function button(label, action, retryLink = false) {
     const control = document.createElement("button");
@@ -46,8 +72,10 @@ async function mount(root, port, attach, saved = false) {
   }
 
   async function refresh() {
-    list.replaceChildren();
-    for (const project of await port.list()) {
+    const projects = await port.list();
+    if (!root.contains(view)) return;
+    const sections = [];
+    for (const project of projects) {
       const section = document.createElement("section");
       const name = document.createElement("h3");
       name.textContent = project.name;
@@ -62,11 +90,27 @@ async function mount(root, port, attach, saved = false) {
           const detail = await port.open(project.id, ref);
           if (!root.contains(view)) return;
           root.dispatchEvent(new CustomEvent("resource-open", { detail }));
-        }), button("Remove from project", () => port.remove(project.id, ref)));
+        }));
+        if (canDownload) {
+          row.append(button("Download design", () => port.download(project.id, ref)));
+        }
+        row.append(button("Remove from project", () => port.remove(project.id, ref)));
+        const info = await readMeta(port, project.id, ref);
+        if (!root.contains(view)) return;
+        const summary = info ? formatMeta(info) : "";
+        if (summary) {
+          const meta = document.createElement("p");
+          meta.setAttribute("data-resource-meta", "");
+          if (info.state === "sleeping" || info.state === "awake") meta.dataset.state = info.state;
+          if (info.unconfirmed === true) meta.dataset.unconfirmed = "true";
+          meta.textContent = summary;
+          row.append(meta);
+        }
         section.append(row);
       }
-      list.append(section);
+      sections.push(section);
     }
+    list.replaceChildren(...sections);
   }
 
   async function run(action, retryLink = false) {
@@ -78,8 +122,12 @@ async function mount(root, port, attach, saved = false) {
       retryLink = false;
       await refresh();
     } catch (error) {
-      list.replaceChildren();
       const message = guidance(error);
+      if (keepListErrors.has(error?.message) && list.childElementCount > 0) {
+        status.textContent = message;
+        return;
+      }
+      list.replaceChildren();
       if (retryLink && !message) {
         status.textContent = "Link unconfirmed. Retry without saving the draft again.";
         list.append(button("Retry link", action, true));
