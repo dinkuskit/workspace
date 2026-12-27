@@ -78,3 +78,85 @@ test("concurrent project creation cannot silently replace a project", async () =
   assert.match(results.find(r => r.status === "rejected").reason.message, /changed/);
   assert.equal((await w.list()).length, 1);
 });
+
+test("attachSaved retries a lost acknowledgement without duplicating or advancing the saved revision", async () => {
+  const { bind, records } = fixture();
+  const reviewId = crypto.randomUUID();
+  const port = bind({ resolveSaved: async id => id === reviewId ? design : null });
+  const projectId = await port.create("Home");
+  await port.attachSaved(projectId, reviewId);
+  records.set("home", "newer draft");
+  const ref = await port.attachSaved(projectId, reviewId);
+  assert.deepEqual(ref, design);
+  assert.deepEqual((await port.list())[0].resources, [design]);
+  assert.deepEqual(await port.open(projectId, design), design);
+  await assert.rejects(port.open(projectId, { ...design, revision: "r2" }));
+});
+
+test("attachSaved rejects unavailable or invalid saved designs without linking", async () => {
+  const { bind } = fixture();
+  const { revision, ...unversioned } = design;
+  const saved = new Map([
+    [crypto.randomUUID(), null],
+    [crypto.randomUUID(), { ...design, storeId: "other" }],
+    [crypto.randomUUID(), { ...coupon, revision: "r1" }],
+    [crypto.randomUUID(), unversioned],
+  ]);
+  const port = bind({ resolveSaved: async id => saved.get(id) });
+  const projectId = await port.create("Home");
+  for (const reviewId of saved.keys()) {
+    await assert.rejects(port.attachSaved(projectId, reviewId));
+    assert.deepEqual((await port.list())[0].resources, []);
+  }
+});
+
+test("attachSaved checks current edit access and owner visibility on first attach and retry", async () => {
+  const { bind } = fixture();
+  const reviewId = crypto.randomUUID();
+  const projectId = await bind().create("Home");
+  let editable = true;
+  let visible = true;
+  const port = bind({
+    resolveSaved: async id => id === reviewId ? design : null,
+    authorize: async (action, id) => action !== "edit" || (id === projectId && editable),
+    resolve: async (ref, id) => id === projectId && ref.revision === design.revision && visible,
+  });
+  for (const expected of [[], [design]]) {
+    editable = false;
+    await assert.rejects(port.attachSaved(projectId, reviewId));
+    editable = true;
+    visible = false;
+    await assert.rejects(port.attachSaved(projectId, reviewId));
+    visible = true;
+    assert.deepEqual((await bind().list())[0].resources, expected);
+    assert.deepEqual(await port.attachSaved(projectId, reviewId), design);
+  }
+  assert.deepEqual((await port.list())[0].resources, [design]);
+});
+
+test("a receipt lookup cannot outlive project edit access or return a payload", async () => {
+  const { bind } = fixture();
+  const id = await bind().create("Home");
+  const reviewId = crypto.randomUUID();
+  let editable = true;
+  let lookups = 0;
+  const port = bind({
+    authorize: action => action !== "edit" || editable,
+    resolveSaved: () => {
+      lookups++;
+      editable = false;
+      return design;
+    },
+  });
+  for (const invalid of ["", "../path", null, design]) {
+    await assert.rejects(port.attachSaved(id, invalid), /Invalid identifier/);
+  }
+  assert.equal(lookups, 0);
+  await assert.rejects(port.attachSaved(id, reviewId), /Access denied/);
+  await assert.rejects(port.attachSaved(id, reviewId), /Access denied/);
+  assert.equal(lookups, 1);
+  await assert.rejects(bind().attachSaved(id, reviewId), /unavailable/);
+  await assert.rejects(bind({ resolveSaved: () => ({ ...design, title: "copy" }) })
+    .attachSaved(id, reviewId), /unavailable/);
+  assert.deepEqual((await bind().list())[0].resources, []);
+});

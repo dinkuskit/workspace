@@ -28,7 +28,7 @@ function same(a, b) {
 
 // Bind the actor and store in trusted host code. The owner resolves each
 // Resource under current permissions, including project-specific visibility.
-export function workspace({ storeId, storage, authorize, resolve }) {
+export function workspace({ storeId, storage, authorize, resolve, resolveSaved }) {
   const key = identifier(storeId);
   async function check(action, projectId) {
     if (await authorize(action, projectId) !== true) throw new Error("Access denied");
@@ -54,6 +54,15 @@ export function workspace({ storeId, storage, authorize, resolve }) {
 
   async function available(ref, id) {
     if (await resolve(ref, id) !== true) throw new Error("Resource unavailable");
+  }
+
+  async function link(id, ref, { state, refs }) {
+    await available(ref, id);
+    // Resolving an owner or a receipt can take time. Recheck even on replay.
+    await check("edit", id);
+    if (refs.some(r => same(r, ref))) return;
+    refs.push(ref);
+    await write(state);
   }
 
   return {
@@ -83,12 +92,19 @@ export function workspace({ storeId, storage, authorize, resolve }) {
     },
 
     async add(id, input) {
-      const { state, refs } = await project(id, "edit");
-      const ref = resource(key, input);
-      await available(ref, id);
-      if (refs.some(r => same(r, ref))) return;
-      refs.push(ref);
-      await write(state);
+      const target = await project(id, "edit");
+      await link(id, resource(key, input), target);
+    },
+
+    async attachSaved(id, reviewId) {
+      const target = await project(id, "edit");
+      const saved = await resolveSaved?.(identifier(reviewId));
+      if (saved?.kind !== "design" || Object.keys(saved).length !== 6) {
+        throw new Error("Saved Design unavailable");
+      }
+      const ref = resource(key, saved);
+      await link(id, ref, target);
+      return ref;
     },
 
     async open(id, input) {
