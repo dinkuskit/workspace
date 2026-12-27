@@ -52,7 +52,7 @@ Each commit contains one small `project.json` with version, project ID, exact De
 
 ### Host setup
 
-This optional server import needs Node, a recent Git executable and persistent disk outside the preview. Use a trusted, service-owned bare repository with no remotes or other writers. For example, provision an empty directory outside the web root with `umask 077` and `git init --bare /private/data/project-history.git`. Never use the template checkout or an untrusted repository. The default Workspace and browser imports have no Git dependency. A standalone Cloudflare Worker cannot run this Node subprocess adapter.
+This optional server import needs Node, a recent Git executable and persistent disk outside the preview. Use a trusted, service-owned bare repository with no remotes or other writers. For example, provision an empty directory outside the web root with `umask 077` and `git init --bare /private/data/project-history.git`. Never use the template checkout or an untrusted repository. The default Workspace and browser imports do not load Git. A standalone Cloudflare Worker cannot run this Node subprocess adapter.
 
 ```js
 import { projectHistory } from "@dinkuskit/workspace/history";
@@ -81,6 +81,29 @@ const earlier = latest?.previous ? await history.open(latest.previous) : null;
 - `inspect` is required. Resolve the actual template commit that produced the render. On reopen, verify the requested full commit is still retained. Return its lowercase 40- or 64-character Git object ID and a lowercase SHA-256 digest of a stable representation including the immutable preview and its media bytes. Reject missing or unauthorized inputs. Exclude presence, permissions, expiring URLs and live placements. The host owns this verification. Git cannot validate external records by itself.
 - Opening is read-only. It resolves the latest or an ancestor on this project's branch and rechecks the link, current access and matching digest. Pass the authorized Design to its owner to render. Removing its link blocks reopening. A missing version stays unavailable. No fallback to the latest draft, publishing or automatic rollback occurs.
 - Keep the private Git repository, storefront commits, pinned EmDash revisions, Canvas records and media available and backed up. Git records **which version to open**. It cannot replace a lost database or missing media. Board moves stay in Canvas. Saving the Design, linking it and recording a checkpoint are separate steps. A failed checkpoint leaves the saved Design intact. Retry the checkpoint with identical inputs after checking the outcome.
+
+### Cloudflare Workers with local Artifacts
+
+A Worker can use the same history operations through the optional `@dinkuskit/workspace/artifacts` import. This path runs JavaScript Git in the Worker's temporary filesystem. The private Artifacts repository holds the durable commits. No GitHub account or checkout on the preview host is needed for project history.
+
+Use a dedicated [Artifacts binding](https://developers.cloudflare.com/artifacts/api/workers-binding/) with `nodejs_compat` and a compatibility date supporting writable `/tmp` (tested with `2026-12-17`). For [local development](https://developers.cloudflare.com/artifacts/guides/local-development/), use the local simulator and keep remote bindings off. In trusted setup code, create a fresh private repository and call `await initializeArtifacts(repo)` once on its handle. This writes an empty commit on the default branch so the Git client can resolve HEAD. Only the host may write to the repository.
+
+```js
+import { artifactsHistory } from "@dinkuskit/workspace/artifacts";
+
+// Bind on each authenticated request. Choose the repository on the server.
+const repo = await env.REPOS.get("store");
+try {
+  const history = artifactsHistory({ ...bindings, inspect, projectId, repo });
+  return await history.open();
+} finally {
+  repo[Symbol.dispose]();
+}
+```
+
+Use the same `inspect`, expected head and retry rules as above. A save uses a short-lived repository write token inside the Worker, checks the advertised branch tip before pushing without force, and verifies the stored commit. Keep binding handles, tokens and raw errors private. Avoid sharing handles across requests.
+
+`npm test` exercises the Worker and Artifacts locally, including simultaneous saves, retries, a restart, separate branches and revocation. The [two-editor browser test](test/canvas/README.md) also reopens the actual Canvas board. These checks cover small histories on the simulator. Deployed limits, billing, backup and recovery from storage loss remain untested.
 
 ## Verify
 
