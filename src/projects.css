@@ -1,0 +1,28 @@
+[data-workspace] {
+  color: #20263b;
+  max-width: 40rem;
+  margin: auto;
+  font: 16px/1.45 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+[data-workspace] form, [data-workspace] section div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  align-items: end;
+  margin-block: 12px;
+}
+[data-workspace] label { flex: 1; min-width: 10rem; }
+[data-workspace] input, [data-workspace] button {
+  box-sizing: border-box;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font: inherit;
+  min-height: 46px;
+}
+[data-workspace] input { width: 100%; display: block; border: 1px solid #858da8; }
+[data-workspace] button { border: 0; background: #304fc4; color: white; cursor: pointer; }
+[data-workspace] section { padding: 18px; border: 1px solid #ced3e2; border-radius: 18px; margin-bottom: 12px; }
+[data-workspace] section div button { color: inherit; background: #eef1fa; }
+[data-workspace] section div button + button { background: transparent; text-decoration: underline; }
+[data-workspace] h3 { margin: 0 0 12px; }

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+mkdir -p runs
+exec java -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR:?Set TLA2TOOLS_JAR to the verified TLC jar}" tlc2.TLC \
+  -workers 1 -metadir runs/states -config docs/tla/Workspace.cfg docs/tla/Workspace.tla
