@@ -18,8 +18,11 @@ function git(directory, args, input = "") {
       if (error || stderr) reject(new Error("History unavailable"));
       else resolve(stdout.trim());
     });
-    child.stdin.on("error", () => reject(new Error("History unavailable")));
-    child.stdin.end(input);
+    // Read-only commands can exit before even an empty write reaches the pipe.
+    if (input) {
+      child.stdin.on("error", () => reject(new Error("History unavailable")));
+      child.stdin.end(input);
+    }
   });
 }
 

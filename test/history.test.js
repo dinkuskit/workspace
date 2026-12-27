@@ -46,6 +46,9 @@ async function fixture() {
 test("real private Git preserves versions and only stores references and digests", async () => {
   const { bind, git, inputs, renders } = await fixture();
   assert.equal(await bind().open(), null);
+  // Fast Git commands accepting no input must tolerate closing stdin immediately.
+  const empty = await Promise.all(Array.from({ length: 8 }, () => bind().head()));
+  assert.deepEqual(empty, Array(8).fill(null));
   const first = await bind().save(a, null);
   assert.deepEqual(await bind().save(a, null), first);
   assert.deepEqual(await bind().save(a, first.commit), first);
