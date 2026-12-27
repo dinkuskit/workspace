@@ -109,3 +109,104 @@ test("a blank name keeps the list, while conflicts and denied access require a r
   await status.filter({ hasText: /Projects unavailable/ }).waitFor();
   assert.doesNotMatch(await tab.locator("body").innerText(), /Private host error/);
 });
+
+test("recover a saved Design link on a phone, then reopen the exact Design on a laptop", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const reviewId = crypto.randomUUID();
+  const design = { v: 1, storeId: "shop", owner: "canvas", kind: "design", id: "home", revision: "draft-spring01" };
+  let visible = true;
+  let attempts = 0;
+  let row;
+  const storage = {
+    getVersioned: () => structuredClone(row),
+    compareAndSet(key, revision, value) {
+      if (revision !== (row?.revision ?? null)) return { applied: false };
+      row = { revision: crypto.randomUUID(), value };
+      return { applied: true };
+    },
+  };
+  const bind = () => workspace({
+    storeId: "shop", storage, authorize: () => true,
+    resolveSaved: id => id === reviewId ? design : null,
+    resolve: ref => visible && ref.revision === design.revision,
+  });
+  const project = await bind().create("Spring launch");
+  const source = await readFile("src/projects.js", "utf8");
+
+  async function device(mobile) {
+    const tab = await browser.newPage({
+      viewport: mobile ? { width: 360, height: 760 } : { width: 1280, height: 800 },
+      isMobile: mobile, hasTouch: mobile,
+    });
+    tab.setDefaultTimeout(5000);
+    // A separate Workspace-only bridge on each device. Neither port can save a draft.
+    const port = bind();
+    await tab.exposeFunction("listProjects", port.list);
+    await tab.exposeFunction("openResource", port.open);
+    await tab.exposeFunction("attach", async (id, receipt) => {
+      attempts++;
+      if (attempts === 1) throw new Error("Offline");
+      const result = await port.attachSaved(id, receipt);
+      if (attempts === 2) throw new Error("Acknowledgement lost");
+      return result;
+    });
+    await tab.setContent('<meta name="viewport" content="width=device-width,initial-scale=1"><main data-workspace></main>');
+    await tab.addStyleTag({ path: "src/projects.css" });
+    await tab.addScriptTag({ type: "module", content: source + `
+      const root = document.querySelector("main");
+      root.addEventListener("resource-open", event => window.opened = event.detail);
+      const port = { list: listProjects, attachSaved: attach, open: openResource };
+      window.mount = id => id ? mountSavedDesign(root, port, id) : mountProjects(root, port);
+    ` });
+    await tab.waitForFunction(() => !!window.mount);
+    await tab.evaluate(id => window.mount(id), mobile ? reviewId : null);
+    return tab;
+  }
+
+  const phone = await device(true);
+  const add = phone.getByRole("button", { name: "Add to project" });
+  const retry = phone.getByRole("button", { name: "Retry link" });
+  assert.equal(attempts, 0);
+  await add.tap();
+  await retry.waitFor();
+  assert.deepEqual((await bind().list())[0].resources, []);
+  await phone.screenshot({ path: "runs/link-retry.png" });
+  await retry.tap();
+  await phone.waitForFunction(() => !document.querySelector("main > div").inert);
+  await retry.waitFor();
+  assert.deepEqual((await bind().list())[0].resources, [design]);
+  const revision = row.revision;
+  await phone.evaluate(id => window.mount(id), reviewId);
+  assert.equal(attempts, 2);
+  await add.tap();
+  await phone.waitForFunction(() => !document.querySelector("main > div").inert);
+  assert.equal(await phone.getByRole("status").innerText(), "");
+  assert.equal(await phone.getByRole("button", { name: "Design · spring01" }).count(), 1);
+  assert.equal(attempts, 3);
+  assert.equal(row.revision, revision);
+  assert.ok(!JSON.stringify(row).includes(reviewId));
+  assert.ok(await phone.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await phone.screenshot({ path: "runs/linked-design.png" });
+
+  const laptop = await device(false);
+  const link = laptop.getByRole("button", { name: "Design · spring01" });
+  await link.click();
+  await laptop.waitForFunction(() => window.opened && !document.querySelector("main > div").inert);
+  assert.deepEqual(await laptop.evaluate(() => window.opened), design);
+  await laptop.evaluate(() => { window.opened = null; });
+  visible = false;
+  await link.click();
+  await laptop.getByText(/Resource unavailable/).waitFor();
+  assert.equal(await link.count(), 0);
+  await add.tap();
+  await phone.getByText(/Resource unavailable/).waitFor();
+  assert.equal(await retry.count(), 0);
+  assert.equal(await phone.getByRole("button", { name: "Reload projects" }).count(), 1);
+  assert.equal(await laptop.evaluate(() => window.opened), null);
+  assert.deepEqual((await bind().list())[0].resources, []);
+  visible = true;
+  await bind().remove(project, design);
+  assert.deepEqual((await bind().list())[0].resources, []);
+  assert.deepEqual(await bind().attachSaved(project, reviewId), design);
+});
