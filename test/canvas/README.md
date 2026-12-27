@@ -8,7 +8,7 @@ After the Workspace verification setup, run these commands from the Workspace ro
 canvas=/path/to/canvas
 store=/path/to/template-store
 mkdir -p runs/canvas/runs/store
-git -C "$canvas" archive 619d9dd6530cc5061f8150000ac91965586f1871 \
+git -C "$canvas" archive e39c586307420b3f991f4e865d81cdb4df2d1aab \
   package.json package-lock.json src test/board/render.js test/helpers/store.js | tar -xf - -C runs/canvas
 git -C "$store" archive 80427cf38a316cb7d70e47c991f571d386b75e39 \
   starter/seed/seed.json starter/src/features/store-shell/blocks/StoreHero.astro | tar -xf - -C runs/canvas/runs/store
