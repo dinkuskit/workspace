@@ -1,0 +1,6 @@
+node_modules/
+runs/
+.astro/
+dist/
+.env*
+.DS_Store
