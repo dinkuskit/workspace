@@ -210,3 +210,111 @@ test("recover a saved Design link on a phone, then reopen the exact Design on a 
   assert.deepEqual((await bind().list())[0].resources, []);
   assert.deepEqual(await bind().attachSaved(project, reviewId), design);
 });
+
+test("sleeping preview and unconfirmed save keep the receipt and download visible on phone", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const tab = await browser.newPage({ viewport: { width: 360, height: 760 }, hasTouch: true, isMobile: true });
+  tab.setDefaultTimeout(5000);
+  const design = { v: 1, storeId: "shop", owner: "canvas", kind: "design", id: "home", revision: "rev-0002" };
+  const coupon = { v: 1, storeId: "shop", owner: "coupons", kind: "coupon", id: "summer" };
+  let row;
+  const downloadedRefs = [];
+  let meta = { state: "sleeping", receipt: "v2 · rcpt-42", unconfirmed: false };
+  let holdDescribe = false;
+  const pendingResolvers = [];
+  const bind = () => workspace({
+    storeId: "shop", authorize: () => true,
+    resolve: ref => (ref.kind === "design" && ref.revision === design.revision) || (ref.kind === "coupon" && ref.id === coupon.id),
+    storage: {
+      getVersioned: () => structuredClone(row),
+      compareAndSet(key, rev, value) {
+        if (rev !== (row?.revision ?? null)) return { applied: false };
+        row = { value, revision: crypto.randomUUID() };
+        return { applied: true };
+      },
+    },
+  });
+  const base = bind();
+  const projectId = await base.create("Seasonal launch");
+  await base.add(projectId, design);
+  await base.add(projectId, coupon);
+
+  await tab.exposeFunction("listProjects", () => bind().list());
+  await tab.exposeFunction("describeResource", (id, ref) => {
+    if (id !== projectId || ref.kind !== "design" || ref.revision !== design.revision) return null;
+    if (holdDescribe) return new Promise(resolve => pendingResolvers.push(resolve));
+    return meta;
+  });
+  await tab.exposeFunction("downloadResource", (id, ref) => {
+    downloadedRefs.push({ id, ref });
+  });
+  await tab.exposeFunction("openResource", () => {
+    throw new Error(meta.unconfirmed ? "Save unconfirmed" : "Preview sleeping");
+  });
+  await tab.exposeFunction("removeResource", (id, ref) => bind().remove(id, ref));
+  await tab.exposeFunction("createProject", name => bind().create(name));
+  await tab.setContent('<meta name="viewport" content="width=device-width,initial-scale=1"><main data-workspace></main>');
+  await tab.addStyleTag({ path: "src/projects.css" });
+  const source = await readFile("src/projects.js", "utf8");
+  await tab.addScriptTag({ type: "module", content: source + `
+    const root = document.querySelector("main");
+    window.mountCompat = () => mountProjects(root, {
+      list: listProjects, open: openResource, remove: removeResource, create: createProject,
+    });
+    window.mountRich = () => mountProjects(root, {
+      list: listProjects, open: openResource, remove: removeResource, create: createProject,
+      describe: describeResource, download: downloadResource,
+    });
+    await window.mountCompat();
+  ` });
+
+  // Backwards compatibility when describe and download are omitted
+  await tab.getByRole("button", { name: "Design · rev-0002" }).waitFor();
+  await tab.getByRole("button", { name: "Coupon · summer" }).waitFor();
+  assert.equal(await tab.getByRole("button", { name: "Download design" }).count(), 0);
+  assert.equal(await tab.locator("[data-resource-meta]").count(), 0);
+
+  // Pending describe must not block rendering project controls or leaving view inert
+  holdDescribe = true;
+  await tab.evaluate(() => window.mountRich());
+  await tab.getByRole("button", { name: "Design · rev-0002" }).waitFor();
+  await tab.getByRole("button", { name: "Coupon · summer" }).waitFor();
+  assert.equal(await tab.evaluate(() => document.querySelector("main > div").inert), false);
+  // Only Design row gets Download design; Coupon row does not
+  assert.equal(await tab.getByRole("button", { name: "Download design" }).count(), 1);
+  assert.equal(await tab.locator("[data-resource-meta]").count(), 0);
+  while (pendingResolvers.length) pendingResolvers.shift()(meta);
+  holdDescribe = false;
+
+  // Sleeping preview keeps list, receipt, and download button visible and interactive
+  const metaNode = tab.locator("[data-resource-meta]");
+  await metaNode.waitFor();
+  assert.equal(await metaNode.innerText(), "Preview sleeping · Saved · v2 · rcpt-42");
+  assert.equal(await metaNode.getAttribute("data-state"), "sleeping");
+  await tab.getByRole("button", { name: "Design · rev-0002" }).tap();
+  await tab.getByRole("status").filter({ hasText: "Preview is sleeping. Your last confirmed save is still available." }).waitFor();
+  assert.ok(await metaNode.isVisible());
+  assert.equal(await tab.getByRole("button", { name: "Reload projects" }).count(), 0);
+  await tab.getByRole("button", { name: "Download design" }).tap();
+  await tab.waitForFunction(() => !document.querySelector("main > div").inert);
+  assert.equal(downloadedRefs.length, 1);
+  assert.equal(downloadedRefs[0].ref.kind, "design");
+  assert.ok(await tab.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await tab.screenshot({ path: "runs/sleeping-preview.png" });
+
+  // Unconfirmed save retains earlier confirmed receipt and keeps download available
+  meta = { state: "sleeping", receipt: "v2 · rcpt-42", unconfirmed: true };
+  await tab.evaluate(() => window.mountRich());
+  await metaNode.filter({ hasText: "Save unconfirmed" }).waitFor();
+  assert.equal(await metaNode.innerText(), "Preview sleeping · Saved · v2 · rcpt-42 · Save unconfirmed");
+  assert.equal(await metaNode.getAttribute("data-unconfirmed"), "true");
+  await tab.getByRole("button", { name: "Design · rev-0002" }).tap();
+  await tab.getByRole("status").filter({ hasText: "Save was not confirmed. Your earlier confirmed save was kept." }).waitFor();
+  assert.ok(await metaNode.isVisible());
+  assert.match(await metaNode.innerText(), /Saved · v2 · rcpt-42/);
+  await tab.getByRole("button", { name: "Download design" }).tap();
+  await tab.waitForFunction(() => !document.querySelector("main > div").inert);
+  assert.equal(downloadedRefs.length, 2);
+  assert.ok(await tab.evaluate(() => document.body.scrollWidth <= innerWidth));
+});

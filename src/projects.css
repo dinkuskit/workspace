@@ -24,7 +24,15 @@
 [data-workspace] button { border: 0; background: #304fc4; color: white; cursor: pointer; }
 [data-workspace] section { padding: 18px; border: 1px solid #ced3e2; border-radius: 18px; margin-bottom: 12px; }
 [data-workspace] section div button { color: inherit; background: #eef1fa; }
-[data-workspace] section div button + button { background: transparent; text-decoration: underline; }
+[data-workspace] section div button:last-of-type { background: transparent; text-decoration: underline; }
+[data-workspace] [data-resource-meta] {
+  width: 100%;
+  margin: 2px 0 0;
+  font-size: .875rem;
+  color: #46506e;
+}
+[data-workspace] [data-resource-meta][data-state="sleeping"] { color: #364152; }
+[data-workspace] [data-resource-meta][data-unconfirmed="true"] { color: #8c2d19; }
 [data-workspace] [role=status] + div > button + button {
   margin-inline-start: .5rem;
   color: inherit;
