@@ -9,6 +9,7 @@
   },
   "exports": {
     ".": "./src/index.js",
+    "./history": "./src/history.js",
     "./projects": "./src/projects.js",
     "./projects.css": "./src/projects.css"
   },
