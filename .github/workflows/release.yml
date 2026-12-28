@@ -1,8 +1,8 @@
 name: Release
 
 # Publishes @dinkuskit/workspace to npm via OIDC Trusted Publishing (zero static
-# npm token secret) using a hardened 2-job split with byte-reproducible tarball
-# SHA-512 SRI verification.
+# npm token secret) and independently publishes the sandboxed EmDash plugin.
+# Both OIDC jobs consume verified artifacts from the read-only pack job.
 #
 # Triggers:
 # - Push of tag `vX.Y.Z` (stable -> --tag latest) or `vX.Y.Z-beta.N` (beta -> --tag beta)
@@ -47,84 +47,30 @@ jobs:
       tarball_name: ${{ steps.pack.outputs.tarball_name }}
       tarball_sri: ${{ steps.pack.outputs.tarball_sri }}
       node_version: ${{ steps.toolchain.outputs.node_version }}
+      publisher: ${{ steps.gate.outputs.publisher }}
+      bundle: ${{ steps.gate.outputs.bundle }}
+      bundle_sha256: ${{ steps.plugin.outputs.bundle_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
-
-      - name: Fail-closed release gate (event, visibility, tag, strict SemVer)
-        id: gate
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          DISPATCH_ACTION: ${{ inputs.action || '' }}
-          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
-          GITHUB_REF_VAL: ${{ github.ref }}
-          GITHUB_SHA_VAL: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          node --input-type=module - <<'NODE'
-          import { execFileSync } from "node:child_process";
-          import fs from "node:fs";
-
-          const eventName = process.env.EVENT_NAME || "";
-          const action = process.env.DISPATCH_ACTION || "";
-          const visibility = process.env.REPO_VISIBILITY || "";
-          const ref = process.env.GITHUB_REF_VAL || "";
-          const sha = process.env.GITHUB_SHA_VAL || "";
-
-          if (eventName !== "push" && eventName !== "workflow_dispatch") {
-            throw new Error(`Unsupported trigger event "${eventName}"; expected push or workflow_dispatch.`);
-          }
-          const isDryRun = eventName === "workflow_dispatch" && action === "dry-run";
-          if (!isDryRun && visibility !== "public") {
-            throw new Error(`Repository visibility is "${visibility}"; npm OIDC Trusted Publishing requires a public repository.`);
-          }
-
-          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          let version = "";
-          if (ref.startsWith("refs/tags/v")) {
-            version = ref.slice("refs/tags/v".length);
-            const tagCommit = execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], { encoding: "utf8" }).trim();
-            const headCommit = execFileSync("git", ["rev-parse", "--verify", "HEAD"], { encoding: "utf8" }).trim();
-            if (tagCommit !== sha || headCommit !== sha) {
-              throw new Error(`Tag commit mismatch: tag=${tagCommit}, head=${headCommit}, github.sha=${sha}`);
-            }
-          } else if (isDryRun) {
-            version = String(pkg.version || "");
-          } else {
-            throw new Error(`Publish requires a v*.*.* tag ref; got "${ref}".`);
-          }
-
-          const isCanonicalStable = /^\d+\.\d+\.\d+$/.test(version);
-          const isCanonicalBeta = /^\d+\.\d+\.\d+-beta\.\d+$/.test(version);
-          if (!isCanonicalStable && !isCanonicalBeta) {
-            throw new Error(`Expected canonical X.Y.Z or X.Y.Z-beta.N SemVer; got "${version}".`);
-          }
-          if (pkg.version !== version) {
-            throw new Error(`package.json version (${pkg.version}) != target version (${version}).`);
-          }
-
-          const releaseMode = isCanonicalBeta ? "beta" : "stable";
-          const plannedTag = releaseMode === "beta" ? "beta" : "latest";
-          fs.appendFileSync(
-            process.env.GITHUB_OUTPUT,
-            [
-              `target_version=${version}`,
-              `release_mode=${releaseMode}`,
-              `planned_dist_tag=${plannedTag}`,
-              `dry_run=${isDryRun ? "true" : "false"}`,
-            ].join("\n") + "\n",
-          );
-          console.log(`Gate passed: ref=${ref} version=${version} mode=${releaseMode} dry_run=${isDryRun}`);
-          NODE
 
       - name: Setup Node.js from .nvmrc
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .nvmrc
-          cache: npm
+          package-manager-cache: false
+
+      - name: Fail-closed release gate (event, repository, tag, main ancestry and versions)
+        id: gate
+        env:
+          DISPATCH_ACTION: ${{ inputs.action || '' }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+          IS_FORK: ${{ toJSON(github.event.repository.fork) }}
+          NEW_TAG: ${{ github.event.created == true && github.event.deleted == false && github.event.forced == false }}
+        run: node plugin/scripts/release.mjs
 
       - name: Record exact Node version and verify npm >= 11.5.1
         id: toolchain
@@ -132,6 +78,7 @@ jobs:
           set -euo pipefail
           NODE_VER="$(node -p 'process.version.slice(1)')"
           NPM_VER="$(npm --version)"
+          # shellcheck disable=SC2016 # Template literals belong to Node, not the shell.
           node --input-type=module -e '
             const v = process.argv[1];
             const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v);
@@ -152,6 +99,21 @@ jobs:
 
       - name: Run unit, Worker, and browser tests
         run: npm test
+
+      - name: Build once, validate Registry archive and test standalone EmDash site
+        id: plugin
+        working-directory: plugin
+        run: |
+          npm ci --ignore-scripts
+          npm test
+
+      - name: Upload verified Registry archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7.0.0
+        with:
+          name: workspace-plugin-${{ steps.gate.outputs.target_version }}
+          path: plugin/dist/${{ steps.gate.outputs.bundle }}
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Check TLA+ invariants
         env:
@@ -289,17 +251,23 @@ jobs:
           PKG_VERSION: ${{ steps.pack.outputs.version }}
           PLANNED_TAG: ${{ steps.gate.outputs.planned_dist_tag }}
           TARBALL_SRI: ${{ steps.pack.outputs.tarball_sri }}
+          PLUGIN_SHA256: ${{ steps.plugin.outputs.bundle_sha256 }}
         run: |
           {
             echo "## npm dry-run verified \`${PKG_NAME}@${PKG_VERSION}\` (planned tag \`${PLANNED_TAG}\`)"
             echo "- Verified tarball SRI: \`${TARBALL_SRI}\`"
-            echo "- OIDC publish job skipped (\`action=dry-run\`)."
+            echo "- EmDash archive SHA-256: $PLUGIN_SHA256"
+            echo "- Both OIDC publish jobs skipped (\`action=dry-run\`)."
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Publish @dinkuskit/workspace via npm OIDC Trusted Publishing
     needs: pack
-    if: needs.pack.outputs.dry_run != 'true'
+    if: &approved-release >-
+      needs.pack.outputs.dry_run == 'false' &&
+      github.repository == 'dinkuskit/workspace' && github.event.repository.visibility == 'public' &&
+      github.ref == format('refs/tags/v{0}', needs.pack.outputs.version) &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'retry-publish'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -367,14 +335,16 @@ jobs:
 
           const encodedName = encodeURIComponent(pkgName);
           const url = `https://registry.npmjs.org/${encodedName}`;
+          const lookup = () => fetch(url, {
+            redirect: "error",
+            headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+            signal: AbortSignal.timeout(15000),
+          });
           let resp;
           let lastErr;
           for (let attempt = 1; attempt <= 3; attempt++) {
             try {
-              resp = await fetch(url, {
-                headers: { Accept: "application/json" },
-                signal: AbortSignal.timeout(15000),
-              });
+              resp = await lookup();
               if (resp.status === 200 || resp.status === 404) break;
               if (resp.status === 429 || resp.status >= 500) {
                 lastErr = new Error(`npm registry HTTP ${resp.status} (attempt ${attempt}/3)`);
@@ -404,31 +374,36 @@ jobs:
 
           const doc = await resp.json();
           if (
-            !doc || typeof doc !== "object" ||
+            !doc || doc.name !== pkgName || doc.error !== undefined ||
             !doc.versions || typeof doc.versions !== "object" || Array.isArray(doc.versions) ||
             !doc["dist-tags"] || typeof doc["dist-tags"] !== "object" || Array.isArray(doc["dist-tags"])
           ) {
             throw new Error(`Invalid npm registry metadata for ${pkgName}`);
           }
-          const existing = doc.versions?.[pkgVersion];
-          if (existing) {
+          const verifyVersion = (existing) => {
+            if (existing?.name !== pkgName || existing.version !== pkgVersion) {
+              throw new Error(`Invalid npm version identity for ${pkgName}@${pkgVersion}`);
+            }
             if (existing.dist?.integrity !== actualSri) {
               throw new Error(
-                `Refusing idempotent skip: ${pkgName}@${pkgVersion} on npm has dist.integrity=${String(existing.dist?.integrity)}, ` +
+                `Verification failed: ${pkgName}@${pkgVersion} on npm has dist.integrity=${String(existing.dist?.integrity)}, ` +
                 `expected ${actualSri}.`,
               );
             }
             if (existing.gitHead && commitSha && existing.gitHead !== commitSha) {
               throw new Error(
-                `Refusing idempotent skip: ${pkgName}@${pkgVersion} on npm has gitHead=${existing.gitHead}, ` +
+                `Verification failed: ${pkgName}@${pkgVersion} on npm has gitHead=${existing.gitHead}, ` +
                 `expected ${commitSha}.`,
               );
             }
-            if (!existing.dist?.attestations?.url) {
+            if (typeof existing.dist?.attestations?.url !== "string" || !existing.dist.attestations.url.startsWith("https://")) {
               throw new Error(
-                `Refusing idempotent skip: ${pkgName}@${pkgVersion} exists on npm without an attestation record.`,
+                `Verification failed: ${pkgName}@${pkgVersion} exists on npm without an attestation record.`,
               );
             }
+          };
+          if (Object.hasOwn(doc.versions, pkgVersion)) {
+            verifyVersion(doc.versions[pkgVersion]);
             const tagUsed = releaseMode === "beta" ? "beta" : "latest";
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `status=already-published\n`);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `dist_tag=${tagUsed}\n`);
@@ -484,6 +459,18 @@ jobs:
             { stdio: "inherit" },
           );
 
+          // A successful CLI exit alone does not prove the immutable upload is visible.
+          for (let attempt = 1; ; attempt++) {
+            const after = await lookup();
+            if (after.status !== 200) throw new Error(`npm verification HTTP ${after.status}`);
+            const published = await after.json();
+            if (published.name !== pkgName || published.error !== undefined) throw new Error("Wrong npm identity");
+            if (Object.hasOwn(published.versions, pkgVersion) || attempt === 4) {
+              verifyVersion(published.versions[pkgVersion]);
+              break;
+            }
+            await new Promise(resolve => setTimeout(resolve, attempt * 2000));
+          }
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `status=published\n`);
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `dist_tag=${effectiveTag}\n`);
           fs.appendFileSync(
@@ -491,3 +478,66 @@ jobs:
             `## Published \`${pkgName}@${pkgVersion}\` to npm (\`--tag ${effectiveTag}\`)\n- Verified tarball SRI: \`${actualSri}\`\n`,
           );
           NODE
+
+  registry:
+    name: Publish verified Workspace plugin via EmDash OIDC
+    needs: pack
+    if: *approved-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      BUNDLE: plugin/dist/${{ needs.pack.outputs.bundle }}
+      EXPECTED_SHA256: ${{ needs.pack.outputs.bundle_sha256 }}
+      PUBLISHER: ${{ needs.pack.outputs.publisher }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ needs.pack.outputs.node_version }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workspace-plugin-${{ needs.pack.outputs.version }}
+          path: plugin/dist
+      - name: Verify download and check immutable publisher record
+        id: lookup
+        run: node plugin/scripts/registry.mjs before
+      - name: Sign the verified archive
+        if: steps.lookup.outputs.status == 'absent'
+        id: attest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ env.BUNDLE }}
+      - name: Submit the same archive and wait for approval
+        if: steps.lookup.outputs.status == 'absent'
+        id: submit
+        uses: emdash-cms/emdash/apps/release-action@45b542c016d35c7a88a590dce8e600e2384c13a9
+        with:
+          service-url: https://releases.emdashcms.com
+          publisher-did: ${{ env.PUBLISHER }}
+          bundle-file: ${{ env.BUNDLE }}
+          provenance-file: ${{ steps.attest.outputs.bundle-path }}
+          wait-for-approval: "true"
+      - name: Require published receipt and matching PDS record
+        if: steps.lookup.outputs.status == 'absent'
+        env:
+          STATE: ${{ steps.submit.outputs.state }}
+          RELEASE_URI: ${{ steps.submit.outputs.release-uri }}
+          RELEASE_CID: ${{ steps.submit.outputs.release-cid }}
+        run: node plugin/scripts/registry.mjs after
+      - name: Verify provenance for this archive, workflow, tag and commit (including retries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.lookup.outputs.status }}
+        run: |
+          [[ "$STATUS" == verified || "$STATUS" == absent ]] || exit 1
+          gh attestation verify "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners

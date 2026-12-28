@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { chromium } from "@playwright/test";
-import { buildSite, contentRows, forgetRevision, freePort, pluginRows, startSite } from "./site.js";
+import workspace from "../dist/index.mjs";
+import { buildSite, contentRows, forgetRevision, freePort, pluginRows, setEditorAccess, startSite } from "./site.js";
 
 // Inside the package so the built server resolves the package's dependencies.
 const runs = fileURLToPath(new URL("../.site/", import.meta.url));
@@ -91,9 +92,35 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     await page.getByRole("dialog", { name: "Publish changes?" }).getByRole("button", { name: "Publish changes" }).click();
     await until(async () => /<title>Spring home<\/title>/.test(await live()), "published title");
     assert.deepEqual(saved()[0].resources, [link]);
-    await page.goto(`${site.url}/_emdash/admin/plugins/dinkus-workspace/projects`);
+    await page.goto(`${site.url}/_emdash/admin/plugins/${workspace.id}/projects`);
     await page.getByText(/Home — linked published version from .*Live page is now "Spring home"/).first().waitFor();
     assert.equal(await page.getByRole("link", { name: "Open current page" }).count(), 2);
+  });
+
+  await step("pins survive restart; losing edit access denies reads and changes until restored", async () => {
+    const before = contentRows(data);
+    const projects = saved();
+    const post = (route, data) => page.request.post(`${site.url}/_emdash/api/plugins/${workspace.id}/${route}`, {
+      headers: { "X-EmDash-Request": "1" }, data,
+    });
+    setEditorAccess(data, false);
+    await restart({ workspace: true });
+    await signIn();
+    for (const route of ["admin", "editor/panel"]) {
+      for (const input of [{ type: "page_load" }, { type: "form_submit", action_id: "create", values: { name: "Denied" } }]) {
+        const response = await post(route, input);
+        assert.equal(response.status(), 403);
+        assert.equal((await response.json()).error.code, "FORBIDDEN");
+      }
+    }
+    assert.deepEqual(saved(), projects);
+    setEditorAccess(data, true);
+    await signIn();
+    assert.equal((await post("admin", { type: "page_load" })).status(), 200);
+    await openPanel();
+    await settings.getByText(/Live page is now "Spring home"/).first().waitFor();
+    assert.deepEqual(saved(), projects);
+    assert.deepEqual(contentRows(data), before);
   });
 
   await step("removing one link leaves the page and the other project alone", async () => {

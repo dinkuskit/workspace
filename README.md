@@ -2,7 +2,7 @@
 
 Group a store's work into optional projects. A merchant can add the same Coupon to two projects, remove it from one, and keep the coupon and the other link intact. A store starts with one empty Workspace and no projects.
 
-This is an embeddable first implementation. It requires an authenticated merchant host. It has no hosted service or Registry release.
+The npm library requires an authenticated merchant host. The [sandboxed EmDash plugin](#emdash-plugin) runs independently. Neither needs a hosted Workspace service.
 
 ## Resource contract v1
 
@@ -120,7 +120,28 @@ npx playwright install chromium
 npm test
 ```
 
-The test builds a **local bundle**, checks it against the Registry's 128 KiB limit and runs it in a disposable EmDash site with a real browser, including a production build. The plugin is not published, and installing it from the Registry is untested. To try it, build it and add the default export of `plugin/dist/index.mjs` to `sandboxed` in your EmDash config, with `sandboxRunner` set as in [`plugin/test/site/astro.config.mjs`](plugin/test/site/astro.config.mjs).
+The test builds a **local bundle** once. It verifies that the archive contains exactly the site's backend and manifest, checks both private routes and the two read capabilities, and runs Chromium against disposable EmDash with SQLite and workerd. It checks restart, permission loss and recovery, a production build, and removal. To try it locally, add the default export of `plugin/dist/index.mjs` to `sandboxed` in your EmDash config, with `sandboxRunner` set as in [`plugin/test/site/astro.config.mjs`](plugin/test/site/astro.config.mjs). This does not test installation from the live Registry.
+
+## Releasing Workspace
+
+[Release](.github/workflows/release.yml) belongs to this repository alone. Merging, PR checks and a manual `dry-run` do **not** publish. After review and separate release approval, push a new protected tag on a commit reachable from `main` in the public `dinkuskit/workspace` repository. Both package versions and lockfiles must be prepared for the **same new version**; do not reuse an existing npm version. Set the matching slug in `plugin/emdash-plugin.jsonc`:
+
+| Tag | npm channel | EmDash profile |
+| --- | --- | --- |
+| `vX.Y.Z` | `latest` | `dinkus-workspace` |
+| `vX.Y.Z-beta.N` | `beta` | `dinkus-workspace-beta` |
+
+The npm maintenance/archive tags still protect newer channels. The private `plugin/` package is never published to npm. No other plugin, store, or coordinated launch is needed.
+
+**Publisher setup (maintainer only, before the first release):**
+
+1. Restrict creation, updates and deletion of release tags. Allow GitHub-hosted Actions to request OIDC tokens and write artifact attestations. Keep the existing public `@dinkuskit/workspace` npm package and its GitHub Actions Trusted Publisher: owner `dinkuskit`, repository `workspace`, workflow filename `release.yml`, no environment. The workflow cannot bootstrap a missing npm package.
+2. For each listing used, the owner of `did:plc:ekk4pjmkh3k3ql2kfoex3qt4` must prepare its signed profile with the matching slug. From `plugin/` with dependencies installed, use the pinned `npx --no-install emdash-plugin login <handle-or-did>` and `npx --no-install emdash-plugin profile setup --repository https://github.com/dinkuskit/workspace --provenance required --confirmation escalation-only` (or `always` for approval every time). Use **profile** setup, not workflow generation.
+3. With the same publisher, authorize delegated releases at [EmDash Releases](https://releases.emdashcms.com). On first use follow the job summary to confirm the exact repository, `.github/workflows/release.yml`, version-tag scope and no environment. Check the tag and approve any pending release or capability escalation required by policy. See [upstream setup](https://docs.emdashcms.com/plugins/creating-plugins/delegated-releases/). No stored publish token is needed.
+
+**Verification and retry:** CI runs the local archive, site and offline release tests above. The read-only release job also verifies the reproducible npm pack and isolated consumer. The CLI archive's file bytes are preserved with deterministic tar headers. We enforce 120 KiB per file for headroom; upstream allows 128 KiB per file, 256 KiB combined, 20 files, 32 tar entries and 384 KiB compressed. Separate OIDC jobs then publish the verified artifacts. The Registry job signs the downloaded archive, waits for publication and checks the publisher record, blob identity and GitHub provenance. A signed record does not prove listing approval or installability.
+
+If one job fails, first check for pending approvals or an in-flight intent. After resolving it, select **Release → Run workflow**, choose the **same tag** and `retry-publish` (not a branch). A matching npm SRI and attestation record or matching EmDash checksum, size, blob CID, publisher, workflow and attested commit skips that upload. Authentication, network, ambiguous responses and mismatches fail the run. Never overwrite a conflicting release or move the tag; investigate and prepare a new reviewed version if the bytes differ.
 
 ## Try the npm package locally
 
