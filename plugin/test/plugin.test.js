@@ -1,0 +1,142 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { chromium } from "@playwright/test";
+import { buildSite, contentRows, forgetRevision, freePort, pluginRows, startSite } from "./site.js";
+
+// Inside the package so the built server resolves the package's dependencies.
+const runs = fileURLToPath(new URL("../.site/", import.meta.url));
+
+async function until(check, label) {
+  for (let left = 100; left; left--) {
+    if (await check()) return;
+    await new Promise(done => setTimeout(done, 100));
+  }
+  throw new Error(`Timed out: ${label}`);
+}
+
+test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
+  await mkdir(runs, { recursive: true });
+  const data = await mkdtemp(`${runs}site-`);
+  const port = await freePort();
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1400, height: 1200 } });
+  let site;
+  t.after(async () => {
+    await browser.close();
+    await site?.stop();
+    await rm(data, { recursive: true, force: true });
+  });
+
+  // Each step builds on the site the previous one left, so the first failure ends the run.
+  const step = async (name, run) => {
+    let failed = false;
+    await t.test(name, () => run().catch(error => { failed = true; throw error; }));
+    if (failed) throw new Error(`Stopped after: ${name}`);
+  };
+  const restart = async options => {
+    await site?.stop();
+    site = await startSite({ data, port, ...options });
+  };
+  const settings = page.getByRole("complementary", { name: "Settings" });
+  const button = name => settings.getByRole("button", { name, exact: true });
+  const live = async () => (await fetch(`${site.url}/`)).text();
+  const saved = () => pluginRows(data).flatMap(row => row.projects)
+    .map(project => ({ name: project.name, resources: project.resources }));
+  const openEditor = async () => {
+    await page.goto(`${site.url}/_emdash/admin/content/pages/home`);
+    const welcome = page.getByRole("button", { name: "Get Started" });
+    await settings.or(welcome).first().waitFor({ timeout: 60_000 });
+    // The welcome dialog can open just after the editor does.
+    await page.waitForLoadState("networkidle");
+    if (await welcome.isVisible()) await welcome.click();
+    await settings.waitFor();
+  };
+  const openPanel = async () => {
+    await openEditor();
+    await button("Projects").click();
+    await button("Create and add page").waitFor();
+  };
+  const create = async name => {
+    await settings.getByLabel("New project").fill(name);
+    await button("Create and add page").click();
+    await until(() => saved().some(project => project.name === name && project.resources.length), `project ${name}`);
+    await until(async () => await settings.getByLabel("New project").inputValue() === "", "cleared name");
+  };
+  const signIn = () => page.goto(`${site.url}/_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`);
+
+  let link;
+  await step("adding a page to two projects stores links and writes no content", async () => {
+    await restart({ workspace: true });
+    const setup = await fetch(`${site.url}/_emdash/api/setup/dev-bypass`, { method: "POST", headers: { "X-EmDash-Request": "1" } });
+    assert.equal(setup.status, 200);
+    await signIn();
+    const before = contentRows(data);
+    await openPanel();
+    await create("Spring launch");
+    await create("Homepage refresh");
+    const [entry] = before.pages;
+    link = { v: 1, storeId: "site", owner: "canvas", kind: "design", id: entry.id, revision: entry.live_revision_id };
+    assert.deepEqual(saved(), [
+      { name: "Spring launch", resources: [link] },
+      { name: "Homepage refresh", resources: [link] },
+    ]);
+    assert.deepEqual(contentRows(data), before);
+  });
+
+  await step("a link keeps its exact version when the page is edited and published", async () => {
+    await page.getByRole("textbox", { name: "Title", exact: true }).fill("Spring home");
+    await page.getByRole("button", { name: "Publish changes" }).click({ timeout: 10_000 });
+    await page.getByRole("dialog", { name: "Publish changes?" }).getByRole("button", { name: "Publish changes" }).click();
+    await until(async () => /<title>Spring home<\/title>/.test(await live()), "published title");
+    assert.deepEqual(saved()[0].resources, [link]);
+    await page.goto(`${site.url}/_emdash/admin/plugins/dinkus-workspace/projects`);
+    await page.getByText(/^Home, version from/).first().waitFor();
+    assert.equal(await page.getByRole("link", { name: "Open page" }).count(), 2);
+  });
+
+  await step("removing one link leaves the page and the other project alone", async () => {
+    const before = contentRows(data);
+    await openPanel();
+    await button("Remove from project").first().click();
+    await until(() => saved()[0].resources.length === 0, "removed link");
+    assert.deepEqual(saved()[1].resources, [link]);
+    assert.deepEqual(contentRows(data), before);
+  });
+
+  await step("a link to a version EmDash no longer keeps is labeled and can be removed", async () => {
+    forgetRevision(data, link.revision);
+    const before = contentRows(data);
+    await openPanel();
+    await settings.getByText("This version is no longer kept by EmDash").waitFor();
+    await button("Remove from project").click();
+    await until(() => saved().every(project => project.resources.length === 0), "removed old link");
+    assert.deepEqual(contentRows(data), before);
+  });
+
+  await step("the production build runs the sandbox on the same data", async () => {
+    await buildSite({ data });
+    await restart({ workspace: true, mode: "production" });
+    await openPanel();
+    await create("Made in production");
+    assert.equal(saved().length, 3);
+  });
+
+  await step("removing Workspace leaves pages, drafts and editing intact", async () => {
+    await restart({ workspace: true });
+    await signIn();
+    await openEditor();
+    await page.getByRole("textbox", { name: "Title", exact: true }).fill("Unpublished title");
+    const revisions = contentRows(data).revisions.length;
+    await until(() => contentRows(data).revisions.length > revisions, "draft before removal");
+    const before = contentRows(data);
+    await restart({ workspace: false });
+    await signIn();
+    await openEditor();
+    assert.equal(await button("Projects").count(), 0);
+    assert.equal(await page.getByRole("textbox", { name: "Title", exact: true }).inputValue(), "Unpublished title");
+    assert.deepEqual(contentRows(data), before);
+    assert.match(await live(), /<title>Spring home<\/title>/);
+  });
+});

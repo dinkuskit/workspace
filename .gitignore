@@ -4,3 +4,7 @@ runs/
 dist/
 .env*
 .DS_Store
+.bundle/
+.emdash/
+plugin/.site/
+plugin/test/site/emdash-env.d.ts

@@ -1,0 +1,9 @@
+---
+import { getEmDashEntry } from "emdash";
+const { entry } = await getEmDashEntry("pages", "home");
+if (!entry) return new Response(null, { status: 404 });
+---
+<html lang="en">
+  <head><title>{entry.data.title}</title></head>
+  <body><main><p {...entry.edit.title}>{entry.data.title}</p>{entry.data.layout.map((block: { headline: string }) => <h1>{block.headline}</h1>)}</main></body>
+</html>

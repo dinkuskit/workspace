@@ -1,0 +1,39 @@
+{
+  "$schema": "https://emdashcms.com/seed.schema.json",
+  "version": "1",
+  "meta": { "name": "Workspace plugin test site" },
+  "settings": { "title": "Test shop" },
+  "blockTypes": [
+    {
+      "slug": "store_hero", "label": "Store hero", "category": "Layout", "currentVersion": 1,
+      "versions": [{ "version": 1, "fields": [
+        { "slug": "headline", "label": "Headline", "type": "string", "required": true },
+        { "slug": "deck", "label": "Introduction", "type": "text" }
+      ] }]
+    }
+  ],
+  "collections": [
+    {
+      "slug": "pages", "label": "Pages", "labelSingular": "Page",
+      "supports": ["drafts", "revisions"], "urlPattern": "/{slug}",
+      "fields": [
+        { "slug": "title", "label": "Title", "type": "string", "required": true },
+        { "slug": "layout", "label": "Layout", "type": "blocks", "validation": { "allowedTypes": ["store_hero"], "maxItems": 50 } }
+      ]
+    }
+  ],
+  "content": {
+    "pages": [
+      {
+        "id": "home", "slug": "home", "status": "published",
+        "data": {
+          "title": "Home",
+          "layout": [
+            { "_type": "store_hero", "_version": 1, "_key": "opener", "headline": "Everyday essentials", "deck": "Chosen by the shop." },
+            { "_type": "store_hero", "_version": 1, "_key": "second", "headline": "Made to last", "deck": "Leave this block alone." }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -105,6 +105,23 @@ Use the same `inspect`, expected head and retry rules as above. A save uses a sh
 
 `npm test` exercises the Worker and Artifacts locally, including simultaneous saves, retries, a restart, separate branches and revocation. The [two-editor browser test](test/canvas/README.md) also reopens the actual Canvas board. These checks cover small histories on the simulator. Deployed limits, billing, backup and recovery from storage loss remain untested.
 
+## EmDash plugin
+
+[`plugin/`](plugin) is a separate sandboxed plugin for EmDash 1.8.0 that runs without another app, Canvas, an assistant or a hosted service. It adds a **Projects** panel to the editor for `pages` and a **Projects** page to the admin.
+
+- An editor can create a project and add the page's **published version**. The link is a Design Resource with that exact revision, so later edits do not move it. Unpublished autosaves are not linked because EmDash deletes each one on the next edit. EmDash can also prune old revisions. Such a link stays in the project, marked as no longer kept, until someone removes it.
+- **Remove from project** deletes the link only. The plugin can read content and revisions, but cannot write or publish. Removing the plugin leaves pages and drafts as they were.
+- Everyone with EmDash's `content:edit_any` permission shares the same projects. Project-specific permissions need the host library above.
+
+```sh
+cd plugin
+npm ci --ignore-scripts
+npx playwright install chromium
+npm test
+```
+
+The test builds a **local bundle**, checks it against the Registry's 128 KiB limit and runs it in a disposable EmDash site with a real browser, including a production build. The plugin is not published, and installing it from the Registry is untested. To try it, build it and add the default export of `plugin/dist/index.mjs` to `sandboxed` in your EmDash config, with `sandboxRunner` set as in [`plugin/test/site/astro.config.mjs`](plugin/test/site/astro.config.mjs).
+
 ## Try the npm package locally
 
 Use Node from `.nvmrc` and run `npm pack` in this checkout. From your authenticated host project, install the resulting tarball.
