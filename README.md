@@ -110,10 +110,10 @@ Use the same `inspect`, expected head and retry rules as above. A save uses a sh
 Use Node from `.nvmrc` and run `npm pack` in this checkout. From your authenticated host project, install the resulting tarball.
 
 ```sh
-npm install /path/to/dinkuskit-workspace-0.0.0.tgz
+npm install /path/to/dinkuskit-workspace-0.1.0.tgz
 ```
 
-This private preview packages the project library, picker, stylesheet and optional history adapters. The host supplies identity, permissions and storage. The local history adapter requires Git. Using the Artifacts adapter requires a separately configured Worker binding. No Registry listing or hosted account is required.
+The npm package includes the project library, picker, stylesheet and optional history adapters. The host supplies identity, permissions and storage. The local history adapter requires Git. Using the Artifacts adapter requires a separately configured Worker binding. No Registry listing or hosted account is required.
 
 See the [isolated install check](proof/npm-preview/PROOF.md) to verify each public import.
 
