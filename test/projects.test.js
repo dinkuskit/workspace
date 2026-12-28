@@ -31,10 +31,12 @@ test("phone project picker attaches, opens and removes a coupon without deleting
     await mountProjects(root, { create: projects_create, add: projects_add, remove: projects_remove,
       open: projects_open, list: projects_list }, ${JSON.stringify(coupon)});
   ` });
+  await tab.getByText(/No projects yet\. Create one to group links to saved versions\./).waitFor();
   await tab.getByLabel("New project").fill("Summer collection");
   await tab.getByText("Create", { exact: true }).tap();
   await tab.getByText("Add to project").tap();
   await tab.getByText("Coupon · summer").waitFor();
+  assert.equal(await tab.getByText(/No projects yet\./).count(), 0);
   assert.equal(await tab.getByRole("status").innerText(), "");
   await tab.getByText("Coupon · summer").tap();
   await tab.waitForFunction(() => window.opened);

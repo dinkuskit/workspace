@@ -92,8 +92,8 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     await until(async () => /<title>Spring home<\/title>/.test(await live()), "published title");
     assert.deepEqual(saved()[0].resources, [link]);
     await page.goto(`${site.url}/_emdash/admin/plugins/dinkus-workspace/projects`);
-    await page.getByText(/^Home, version from/).first().waitFor();
-    assert.equal(await page.getByRole("link", { name: "Open page" }).count(), 2);
+    await page.getByText(/Home — linked published version from .*Live page is now "Spring home"/).first().waitFor();
+    assert.equal(await page.getByRole("link", { name: "Open current page" }).count(), 2);
   });
 
   await step("removing one link leaves the page and the other project alone", async () => {
@@ -109,7 +109,7 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     forgetRevision(data, link.revision);
     const before = contentRows(data);
     await openPanel();
-    await settings.getByText("This version is no longer kept by EmDash").waitFor();
+    await settings.getByText(/This version is no longer kept by EmDash/).waitFor();
     await button("Remove from project").click();
     await until(() => saved().every(project => project.resources.length === 0), "removed old link");
     assert.deepEqual(contentRows(data), before);
@@ -130,6 +130,8 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     await page.getByRole("textbox", { name: "Title", exact: true }).fill("Unpublished title");
     const revisions = contentRows(data).revisions.length;
     await until(() => contentRows(data).revisions.length > revisions, "draft before removal");
+    await button("Projects").click();
+    await settings.getByText(/Still live; the editor has unpublished changes not in this link\./).waitFor();
     const before = contentRows(data);
     await restart({ workspace: false });
     await signIn();

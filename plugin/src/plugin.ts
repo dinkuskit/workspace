@@ -56,11 +56,36 @@ function removeButton(project: string, ref: Design) {
   };
 }
 
-async function describe(ctx: PluginContext, ref: Design): Promise<string> {
+type CurrentEntry = Awaited<ReturnType<NonNullable<PluginContext["content"]>["get"]>>;
+
+const pageTitle = (data: Record<string, unknown> | undefined) =>
+  typeof data?.title === "string" && data.title.trim() ? data.title.trim() : "Untitled page";
+
+async function describe(ctx: PluginContext, ref: Design, current: CurrentEntry): Promise<string> {
   const revision = await revisionOf(ctx, ref);
-  if (!revision) return "This version is no longer kept by EmDash";
-  const title = typeof revision.data.title === "string" ? revision.data.title : "Untitled page";
-  return `${title}, version from ${revision.createdAt.slice(0, 16).replace("T", " ")} UTC`;
+  if (!revision) {
+    return "This version is no longer kept by EmDash. Removing this link leaves the page unchanged.";
+  }
+  const linkedTitle = pageTitle(revision.data);
+  const when = revision.createdAt.slice(0, 16).replace("T", " ");
+  const prefix = `${linkedTitle} — linked published version from ${when} UTC.`;
+  if (!current) return `${prefix} The current page is unavailable in EmDash.`;
+  const hasDraft = Boolean(current.draftRevisionId);
+  if (current.liveRevisionId === ref.revision) {
+    return hasDraft
+      ? `${prefix} Still live; the editor has unpublished changes not in this link.`
+      : `${prefix} Matches the live page in EmDash.`;
+  }
+  if (!current.liveRevisionId) {
+    return `${prefix} Currently unpublished in EmDash; this link stays on the earlier version.`;
+  }
+  const liveRevision = await ctx.content!.getRevision!(COLLECTION, ref.id, current.liveRevisionId);
+  const liveTitle = liveRevision ? pageTitle(liveRevision.data) : undefined;
+  const draftNote = hasDraft ? " (with unpublished changes in the editor)" : "";
+  if (liveTitle && liveTitle !== linkedTitle) {
+    return `${prefix} Live page is now "${liveTitle}"${draftNote}; this link stays on the earlier version.`;
+  }
+  return `${prefix} A newer published version is now live${draftNote}; this link stays on the earlier version.`;
 }
 
 const interactionInput = z.discriminatedUnion("type", [
@@ -84,7 +109,7 @@ async function act(ctx: PluginContext, input: Interaction | undefined, entryId?:
     const link = linkValue.safeParse(input.value);
     if (!link.success) return undefined;
     await bound.remove(link.data.project, design(link.data.id, link.data.revision));
-    return done("Removed from the project. The page has not changed.");
+    return done("Removed from the project. The page and its published version were not changed.");
   }
   if (input?.type !== "form_submit") return undefined;
 
@@ -100,7 +125,7 @@ async function act(ctx: PluginContext, input: Interaction | undefined, entryId?:
   const revision = (await ctx.content!.get(COLLECTION, entryId))?.liveRevisionId;
   if (!revision) return failed("Publish this page before adding it to a project.");
   await bound.add(creating ? await bound.create(name!) : String(input.values.project), design(entryId, revision));
-  return done("Published version added to the project.");
+  return done("Linked the current published version. Later edits will not move this link.");
 }
 
 async function attempt(ctx: PluginContext, input: Interaction | undefined, entryId?: string): Promise<Outcome> {
@@ -125,15 +150,25 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
   const entry = route.ui?.surface === "content-editor-panel" ? route.ui.entry : undefined;
   if (entry?.collection !== COLLECTION) return { blocks: [context("Open Projects from a saved page.")] };
   const toast = await attempt(ctx, interactionInput.safeParse(route.input).data, entry.id);
-  const all = await allProjects(ctx);
+  const [all, current] = await Promise.all([
+    allProjects(ctx),
+    ctx.content!.get(COLLECTION, entry.id),
+  ]);
   const blocks: Block[] = [];
   for (const { id, name, resources } of all) {
     for (const ref of resources.filter(candidate => candidate.id === entry.id)) {
-      blocks.push({ type: "section", text: name }, context(await describe(ctx, ref)),
+      blocks.push({ type: "section", text: name }, context(await describe(ctx, ref, current)),
         { type: "actions", elements: [removeButton(id, ref)] });
     }
   }
-  if (!blocks.length) blocks.push(context("This page is not in a project."));
+  if (!blocks.length) {
+    blocks.push(context(
+      "This page is not in a project. Adding links its published version only — draft edits are skipped, and later changes won't move the link."
+    ));
+  }
+  if (!current?.liveRevisionId) {
+    blocks.push(context("Publish this page first to link it. Only published versions can be added to a project."));
+  }
   if (all.length) {
     blocks.push({ type: "divider" }, {
       type: "form", block_id: "add",
@@ -151,15 +186,34 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
 async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promise<BlockResponse> {
   const toast = await attempt(ctx, interactionInput.safeParse(route.input).data);
   const all = await allProjects(ctx);
+  const entries = new Map<string, Promise<CurrentEntry>>();
+  const currentOf = (id: string) => {
+    let pending = entries.get(id);
+    if (!pending) {
+      pending = ctx.content!.get(COLLECTION, id);
+      entries.set(id, pending);
+    }
+    return pending;
+  };
   const blocks: Block[] = [{ type: "header", text: "Projects" }];
-  if (!all.length) blocks.push(context("No projects yet. Create one here, or from the Projects panel on a page."));
+  if (!all.length) {
+    blocks.push(context(
+      "No projects yet. Projects group links to published page versions without copying or editing pages. Create one here, or from the Projects panel on a page."
+    ));
+  } else {
+    blocks.push(context(
+      "Projects keep links to the published version from when each page was added. Opening a page opens its current editor state; removing a link leaves the page unchanged."
+    ));
+  }
   for (const { id, name, resources } of all) {
     blocks.push({ type: "header", text: name });
-    if (!resources.length) blocks.push(context("No pages. Add one from its editor."));
+    if (!resources.length) {
+      blocks.push(context("No linked pages yet. Open a page editor and choose Projects to link its published version."));
+    }
     for (const ref of resources) {
       blocks.push({
-        type: "section", text: await describe(ctx, ref),
-        accessory: { type: "link", label: "Open page", target: { kind: "content", collection: COLLECTION, id: ref.id } },
+        type: "section", text: await describe(ctx, ref, await currentOf(ref.id)),
+        accessory: { type: "link", label: "Open current page", target: { kind: "content", collection: COLLECTION, id: ref.id } },
       }, { type: "actions", elements: [removeButton(id, ref)] });
     }
   }
