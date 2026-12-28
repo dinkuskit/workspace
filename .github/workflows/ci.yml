@@ -72,7 +72,8 @@ jobs:
           node-version-file: .nvmrc
       - run: npm ci --ignore-scripts
       - run: node_modules/.bin/playwright install --with-deps chromium
-      - run: npm test
+      - name: Check Registry archive, offline release retries and standalone site (no publication)
+        run: npm test
 
   model:
     name: TLA+ workspace

@@ -1,22 +1,66 @@
-// Packs the plugin exactly as a Registry release would, without publishing it.
 import { bundlePlugin } from "@emdash-cms/plugin-cli";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { MAX_BUNDLE_DECOMPRESSED_BYTES, validatePluginBundle } from "@emdash-cms/registry-verification";
+import { parse } from "jsonc-parser";
+import { packTar, unpackTar } from "modern-tar";
+import assert from "node:assert/strict";
+import { hash } from "node:crypto";
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { declaredAccess, publisher, repository, workspaceRelease } from "./release.mjs";
 
-const LIMIT = 128 * 1024;
 const root = fileURLToPath(new URL("..", import.meta.url));
-const out = `${root}.bundle`;
-await rm(out, { recursive: true, force: true });
-await mkdir(`${out}/files`, { recursive: true });
-const { tarballPath } = await bundlePlugin({ dir: root, outDir: `${out}/build` });
-execFileSync("tar", ["-xf", tarballPath, "-C", `${out}/files`]);
-const backend = await readFile(`${out}/files/backend.js`);
-const manifest = JSON.parse(await readFile(`${out}/files/manifest.json`, "utf8"));
-if (backend.byteLength >= LIMIT) throw new Error(`backend.js is ${backend.byteLength} bytes; the Registry limit is ${LIMIT}`);
-if (manifest.routes.some(route => route.public)) throw new Error("Every route must stay private");
-const extra = manifest.capabilities.filter(name => !["content:read", "content:revisions:read"].includes(name));
-if (extra.length) throw new Error(`Unexpected capability: ${extra.join(", ")}`);
-console.log(`local_bundle=pass backend_bytes=${backend.byteLength} limit_bytes=${LIMIT} ` +
-  `sha256=${createHash("sha256").update(backend).digest("hex")} capabilities=${manifest.capabilities.join(",")}`);
+const budget = 120 * 1024;
+
+export async function inspect(bytes, { slug, version }) {
+  // The upstream verifier enforces the compressed, decompressed, total, file and entry limits.
+  const result = await validatePluginBundle(bytes, { expectedSlug: slug, expectedVersion: version });
+  assert.ok(result.success, `Invalid Registry bundle: ${result.error?.code}`);
+  const entries = await unpackTar(gunzipSync(bytes, { maxOutputLength: MAX_BUNDLE_DECOMPRESSED_BYTES }));
+  entries.sort((a, b) => a.header.name.localeCompare(b.header.name));
+  assert.deepEqual(entries.map(e => e.header.name), ["backend.js", "manifest.json"]);
+  for (const { header, data } of entries) {
+    assert.equal(header.type, "file");
+    assert.ok(data.length > 0 && data.length <= budget, `${header.name}: ${data.length} bytes outside 120 KiB budget`);
+  }
+  const manifest = JSON.parse(Buffer.from(entries[1].data));
+  assert.equal(manifest.id, slug);
+  assert.equal(manifest.version, version);
+  assert.deepEqual(manifest.declaredAccess, declaredAccess);
+  assert.deepEqual(manifest.capabilities, ["content:read", "content:revisions:read"]);
+  assert.deepEqual(manifest.allowedHosts, []);
+  assert.deepEqual(manifest.hooks, []);
+  assert.deepEqual(manifest.storage, { projects: { indexes: [] } });
+  assert.deepEqual(manifest.routes, ["admin", "editor/panel"].map(name => ({
+    name, methods: ["POST"], public: false, permission: "content:edit_any",
+  })));
+  return entries;
+}
+
+// The CLI tar headers include the builder's uid, gid and current time. Preserve
+// the exact file bytes but make the envelope reproducible across retry runs.
+export async function canonical(entries) {
+  return gzipSync(await packTar(entries.map(({ header, data }) => ({
+    header: { name: header.name, size: data.length, mode: 0o644, mtime: new Date(0) }, body: data,
+  }))), { level: 9 });
+}
+
+if (import.meta.main) {
+  const release = workspaceRelease();
+  const config = parse(await readFile(`${root}emdash-plugin.jsonc`, "utf8"));
+  assert.equal(config.slug, release.slug);
+  assert.equal(config.publisher, publisher);
+  assert.equal(config.repo, `https://github.com/${repository}`);
+  // bundlePlugin builds dist/ itself, including the descriptor used by the site test.
+  const { tarballPath } = await bundlePlugin({ dir: root });
+  const entries = await inspect(await readFile(tarballPath), release);
+  const bytes = await canonical(entries);
+  const [backend, manifest] = await inspect(bytes, release);
+  assert.ok((await readFile(`${root}dist/plugin.mjs`)).equals(backend.data));
+  assert.ok((await readFile(`${root}dist/manifest.json`)).equals(manifest.data));
+  await writeFile(tarballPath, bytes);
+  const digest = hash("sha256", bytes);
+  console.log(`${release.slug}@${release.version} backend=${backend.data.length} manifest=${manifest.data.length} ` +
+    `budget=${budget} gzip=${bytes.length} sha256=${digest}`);
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `bundle_sha256=${digest}\n`);
+}

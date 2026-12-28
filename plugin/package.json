@@ -1,6 +1,6 @@
 {
   "name": "@dinkuskit/workspace-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Sandboxed EmDash plugin that groups page versions into projects",
   "license": "MIT",
@@ -17,7 +17,7 @@
     "./sandbox": "./dist/plugin.mjs"
   },
   "scripts": {
-    "build": "emdash-plugin validate && emdash-plugin build && node scripts/check-bundle.mjs",
+    "build": "emdash-plugin validate && node scripts/check-bundle.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && npm run build && node --test test/*.test.js"
   },
@@ -26,15 +26,19 @@
     "@astrojs/react": "7.1.11",
     "@emdash-cms/blocks": "1.8.0",
     "@emdash-cms/plugin-cli": "0.13.9",
+    "@emdash-cms/registry-verification": "0.4.1",
     "@emdash-cms/sandbox-workerd": "0.9.11",
     "@playwright/test": "1.61.1",
     "astro": "7.5.3",
     "emdash": "1.8.0",
+    "jsonc-parser": "3.3.1",
     "kysely": "0.29.5",
+    "modern-tar": "0.7.7",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "typescript": "6.0.3",
     "workerd": "1.20261217.1",
+    "yaml": "2.9.1",
     "zod": "4.6.7"
   }
 }

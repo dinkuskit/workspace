@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import workspace from "../dist/index.mjs";
 
 const root = fileURLToPath(new URL("./site", import.meta.url));
 const astro = fileURLToPath(new URL("../node_modules/astro/bin/astro.mjs", import.meta.url));
@@ -33,7 +34,7 @@ export async function startSite({ data, port, workspace, mode = "dev" }) {
   delete env.NODE_ENV;
   const child = production
     ? spawn(process.execPath, [`${data}/dist/server/entry.mjs`], { cwd: root, env: { ...env, NODE_ENV: "production", HOST: "127.0.0.1", PORT: String(port) } })
-    : spawn(process.execPath, [astro, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: root, env });
+    : spawn(process.execPath, [astro, "dev", "--ignore-lock", "--host", "127.0.0.1", "--port", String(port)], { cwd: root, env });
   let log = "";
   child.stdout.on("data", chunk => { log += chunk; });
   child.stderr.on("data", chunk => { log += chunk; });
@@ -64,8 +65,19 @@ export function contentRows(data) {
 export function pluginRows(data) {
   const db = new DatabaseSync(`${data}/site.db`, { readOnly: true });
   try {
-    return db.prepare("SELECT collection, data FROM _plugin_storage WHERE plugin_id = 'dinkus-workspace' ORDER BY id").all()
+    return db.prepare("SELECT collection, data FROM _plugin_storage WHERE plugin_id = ? ORDER BY id").all(workspace.id)
       .map(row => ({ collection: row.collection, ...JSON.parse(row.data) }));
+  } finally {
+    db.close();
+  }
+}
+
+/** Change the sole synthetic user's role, never the page or plugin data. */
+export function setEditorAccess(data, allowed) {
+  const db = new DatabaseSync(`${data}/site.db`);
+  try {
+    const { changes } = db.prepare("UPDATE users SET role = ?").run(allowed ? 50 : 10);
+    if (changes !== 1) throw new Error("Expected one disposable user");
   } finally {
     db.close();
   }
