@@ -73,15 +73,15 @@ export async function openArtifactsRepo(namespace, name, { create = false, initi
   }
   if (initialize) {
     try {
-      const { defaultBranch } = await repo.info().catch(unavailable);
+      const { defaultBranch } = await repo.info();
       check(typeof defaultBranch === "string" && defaultBranch.length > 0, "History unavailable");
-      const { refs } = await repo.listRefs({ prefix: "refs/heads/" + defaultBranch, limit: 100 }).catch(unavailable);
+      const { refs } = await repo.listRefs({ prefix: "refs/heads/" + defaultBranch, limit: 100 });
       if (!refs.some(r => r.shortName === defaultBranch)) {
         await initializeArtifacts(repo);
       }
-    } catch (error) {
+    } catch {
       repo[Symbol.dispose]?.();
-      throw error;
+      unavailable();
     }
   }
   return repo;
@@ -108,8 +108,8 @@ function unavailable() {
 async function stage(repo, branch, text, current) {
   const ref = branch.slice("refs/heads/".length);
   const local = { fs, dir: "/tmp/" + crypto.randomUUID() };
-  const { remote: url } = await repo.info();
-  const { plaintext } = await repo.createToken("write", 120);
+  const { remote: url } = await repo.info().catch(unavailable);
+  const { plaintext } = await repo.createToken("write", 120).catch(unavailable);
   const remote = {
     ...local, http, url, ref,
     onAuth: () => ({ username: "x", password: plaintext.split("?expires=")[0] }),

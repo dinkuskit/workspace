@@ -232,6 +232,24 @@ test("openArtifactsRepo separates create() metadata from get() handle and dispos
   );
   assert.equal(disposed, 2);
 
+  // Unborn repo where createToken() fails during initializeArtifacts must still dispose and sanitize.
+  const unbornTokenFail = {
+    async create() { return metadata; },
+    async get() {
+      return {
+        info: async () => ({ defaultBranch: "main", remote: "https://repo.invalid" }),
+        listRefs: async () => ({ refs: [] }),
+        createToken: async () => { throw new Error("raw-create-token-secret"); },
+        [Symbol.dispose]() { disposed++; },
+      };
+    },
+  };
+  await assert.rejects(
+    openArtifactsRepo(unbornTokenFail, "store", { create: true }),
+    /^Error: History unavailable$/,
+  );
+  assert.equal(disposed, 3);
+
   // withArtifactsHistory disposes handle even when callback throws.
   await assert.rejects(
     withArtifactsHistory(
@@ -244,7 +262,7 @@ test("openArtifactsRepo separates create() metadata from get() handle and dispos
     ),
     /Callback failed/,
   );
-  assert.equal(disposed, 3);
+  assert.equal(disposed, 4);
   await assert.rejects(openArtifactsRepo(namespace, "../escape"), /Invalid identifier/);
 });
 

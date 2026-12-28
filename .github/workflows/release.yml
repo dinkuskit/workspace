@@ -378,11 +378,13 @@ jobs:
               if (resp.status === 200 || resp.status === 404) break;
               if (resp.status === 429 || resp.status >= 500) {
                 lastErr = new Error(`npm registry HTTP ${resp.status} (attempt ${attempt}/3)`);
+                resp = null;
                 if (attempt < 3) await new Promise((r) => setTimeout(r, 1500 * attempt));
                 continue;
               }
               throw new Error(`npm registry returned non-retryable HTTP ${resp.status} for ${pkgName}`);
             } catch (err) {
+              resp = null;
               lastErr = err;
               if (attempt < 3) await new Promise((r) => setTimeout(r, 1500 * attempt));
             }
@@ -396,8 +398,18 @@ jobs:
               `OIDC Trusted Publishing requires the package to exist first.`,
             );
           }
+          if (resp.status !== 200) {
+            throw new Error(`Unexpected npm registry HTTP ${resp.status} for ${pkgName}`);
+          }
 
           const doc = await resp.json();
+          if (
+            !doc || typeof doc !== "object" ||
+            !doc.versions || typeof doc.versions !== "object" || Array.isArray(doc.versions) ||
+            !doc["dist-tags"] || typeof doc["dist-tags"] !== "object" || Array.isArray(doc["dist-tags"])
+          ) {
+            throw new Error(`Invalid npm registry metadata for ${pkgName}`);
+          }
           const existing = doc.versions?.[pkgVersion];
           if (existing) {
             if (existing.dist?.integrity !== actualSri) {
