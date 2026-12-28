@@ -2,11 +2,24 @@
   "name": "@dinkuskit/workspace",
   "version": "0.0.0",
   "private": true,
+  "description": "Project membership, Resource links and optional history for trusted DinkusKit hosts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dinkuskit/workspace.git"
+  },
   "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=24.22.0"
   },
+  "files": [
+    "src/index.js",
+    "src/artifacts.js",
+    "src/checkpoints.js",
+    "src/history.js",
+    "src/projects.js",
+    "src/projects.css"
+  ],
   "exports": {
     ".": "./src/index.js",
     "./artifacts": "./src/artifacts.js",

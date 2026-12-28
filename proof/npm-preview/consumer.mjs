@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { workspace, resource } from "@dinkuskit/workspace";
+import { projectHistory } from "@dinkuskit/workspace/history";
+import { artifactsHistory, initializeArtifacts } from "@dinkuskit/workspace/artifacts";
+import { mountProjects, mountSavedDesign } from "@dinkuskit/workspace/projects";
+
+for (const fn of [workspace, projectHistory, artifactsHistory, initializeArtifacts, mountProjects, mountSavedDesign]) {
+  assert.equal(typeof fn, "function");
+}
+const ref = { v: 1, storeId: "shop", owner: "canvas", kind: "design", id: "home", revision: "r1" };
+assert.deepEqual(resource("shop", ref), ref);
+assert.throws(() => resource("other", ref), /Invalid Resource/);
+const css = new URL(import.meta.resolve("@dinkuskit/workspace/projects.css"));
+assert.match(await readFile(css, "utf8"), /\[data-workspace\]/);
+console.log("Workspace package passed");
