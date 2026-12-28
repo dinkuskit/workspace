@@ -105,6 +105,18 @@ Use the same `inspect`, expected head and retry rules as above. A save uses a sh
 
 `npm test` exercises the Worker and Artifacts locally, including simultaneous saves, retries, a restart, separate branches and revocation. The [two-editor browser test](test/canvas/README.md) also reopens the actual Canvas board. These checks cover small histories on the simulator. Deployed limits, billing, backup and recovery from storage loss remain untested.
 
+## Try the npm package locally
+
+Use Node from `.nvmrc` and run `npm pack` in this checkout. From your authenticated host project, install the resulting tarball.
+
+```sh
+npm install /path/to/dinkuskit-workspace-0.0.0.tgz
+```
+
+This private preview packages the project library, picker, stylesheet and optional history adapters. The host supplies identity, permissions and storage. The local history adapter requires Git. Using the Artifacts adapter requires a separately configured Worker binding. No Registry listing or hosted account is required.
+
+See the [isolated install check](proof/npm-preview/PROOF.md) to verify each public import.
+
 ## Verify
 
 Install Git and use Node from `.nvmrc`. Run `npm ci --ignore-scripts`, `npx playwright install chromium` and `npm test`. The browser tests use disposable storage and an owner receipt double. They exercise an offline attempt, a lost link response, remounting on the phone and reopening on a laptop. Run `npm run model` with Java and `TLA2TOOLS_JAR` pointing at the verified TLC 1.7.4 jar from CI. The finite model explores membership, opening, revocation and unlinking in two projects. It checks that records survive and every open remains authorized.
