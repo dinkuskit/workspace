@@ -78,6 +78,12 @@ async function mount(root, port, attach, saved = false) {
     if (!root.contains(view) || gen !== refreshGen) return;
     const sections = [];
     const pendingMeta = [];
+    if (!projects.length) {
+      const empty = document.createElement("p");
+      empty.textContent = "No projects yet. Create one to group links to saved versions. Removing a link never changes the original item.";
+      list.replaceChildren(empty);
+      return;
+    }
     for (const project of projects) {
       const section = document.createElement("section");
       const name = document.createElement("h3");
