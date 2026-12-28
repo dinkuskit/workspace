@@ -8,6 +8,10 @@ test("npm packs all public entries and only their runtime files", () => {
   const [pack] = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], {
     encoding: "utf8",
   }));
+  assert.equal(pack.name, pkg.name);
+  assert.equal(pack.version, pkg.version);
+  assert.equal(pkg.publishConfig.access, "public");
+  assert.notEqual(pkg.private, true);
   const entries = Object.values(pkg.exports);
   const expected = [
     "package.json", "LICENSE", "README.md",
