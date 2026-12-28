@@ -3,7 +3,7 @@
   "slug": "dinkus-workspace",
   "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
   "name": "Workspace",
-  "description": "Group published page versions into projects. Removing a project link never changes the page.",
+  "description": "Group published content versions into projects. Removing a project link never changes the entry.",
   "license": "MIT",
   "author": {
     "name": "DinkusKit",
@@ -13,7 +13,7 @@
     "url": "https://github.com/dinkuskit/workspace/security"
   },
   "repo": "https://github.com/dinkuskit/workspace",
-  // Read access finds the page's title and exact revision. There is no write,
+  // Read access finds the entry's title, fields and exact revision. There is no write,
   // publish or network access.
   "capabilities": ["content:read", "content:revisions:read"],
   "allowedHosts": [],
@@ -23,7 +23,7 @@
   "admin": {
     "pages": [{ "path": "/projects", "label": "Projects", "icon": "folder" }],
     "editorPanels": [
-      { "id": "projects", "title": "Projects", "route": "editor/panel", "collections": ["pages"] }
+      { "id": "projects", "title": "Projects", "route": "editor/panel" }
     ]
   }
 }

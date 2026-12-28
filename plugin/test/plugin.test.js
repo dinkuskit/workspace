@@ -43,10 +43,10 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
   const settings = page.getByRole("complementary", { name: "Settings" });
   const button = name => settings.getByRole("button", { name, exact: true });
   const live = async () => (await fetch(`${site.url}/`)).text();
-  const saved = () => pluginRows(data).flatMap(row => row.projects)
+  const saved = () => pluginRows(data).flatMap(row => row.projects ?? [])
     .map(project => ({ name: project.name, resources: project.resources }));
-  const openEditor = async () => {
-    await page.goto(`${site.url}/_emdash/admin/content/pages/home`);
+  const openEditor = async (collection = "pages", slug = "home") => {
+    await page.goto(`${site.url}/_emdash/admin/content/${collection}/${slug}`);
     const welcome = page.getByRole("button", { name: "Get Started" });
     await settings.or(welcome).first().waitFor({ timeout: 60_000 });
     // The welcome dialog can open just after the editor does.
@@ -54,10 +54,10 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     if (await welcome.isVisible()) await welcome.click();
     await settings.waitFor();
   };
-  const openPanel = async () => {
-    await openEditor();
+  const openPanel = async (collection = "pages", slug = "home") => {
+    await openEditor(collection, slug);
     await button("Projects").click();
-    await button("Create and add page").waitFor();
+    await button(collection === "pages" ? "Create and add page" : "Create and add entry").waitFor();
   };
   const create = async name => {
     await settings.getByLabel("New project").fill(name);
@@ -93,8 +93,29 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     await until(async () => /<title>Spring home<\/title>/.test(await live()), "published title");
     assert.deepEqual(saved()[0].resources, [link]);
     await page.goto(`${site.url}/_emdash/admin/plugins/${workspace.id}/projects`);
-    await page.getByText(/Home — linked published version from .*Live page is now "Spring home"/).first().waitFor();
+    await page.getByText(/Home — linked published version from .* \(pages\)\. Live page is now "Spring home"/).first().waitFor();
     assert.equal(await page.getByRole("link", { name: "Open current page" }).count(), 2);
+    await page.getByRole("button", { name: "Inspect linked version" }).first().click();
+    await page.getByText("Linked version (read-only)").waitFor();
+    await page.getByText("Spring home", { exact: true }).waitFor();
+    await page.getByText(link.revision, { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Close version view" }).click();
+  });
+
+  await step("a same-slug custom collection entry keeps its own collection, fields and blank value", async () => {
+    await openPanel("notes", "home");
+    await button("Add published version").click();
+    await until(() => saved()[0].resources.length === 2, "custom entry linked");
+    await page.goto(`${site.url}/_emdash/admin/plugins/${workspace.id}/projects`);
+    await page.getByText(/Same-slug note — linked published version from .* \(notes\)\. Matches the live entry in EmDash\./).waitFor();
+    assert.equal(await page.getByRole("link", { name: "Open current entry" }).count(), 1);
+    await page.getByRole("button", { name: "Inspect linked version" }).nth(1).click();
+    await page.getByText("/media/plate-01.jpg", { exact: true }).waitFor();
+    await page.getByText("Blank (empty)", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Close version view" }).click();
+    await openPanel("notes", "home");
+    await button("Remove from project").click();
+    await until(() => saved()[0].resources.length === 1, "custom entry unlinked");
   });
 
   await step("pins survive restart; losing edit access denies reads and changes until restored", async () => {
@@ -107,10 +128,16 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     await restart({ workspace: true });
     await signIn();
     for (const route of ["admin", "editor/panel"]) {
-      for (const input of [{ type: "page_load" }, { type: "form_submit", action_id: "create", values: { name: "Denied" } }]) {
+      for (const input of [
+        { type: "page_load" },
+        { type: "block_action", action_id: "inspect", value: { project: "missing", id: link.id, revision: link.revision } },
+        { type: "form_submit", action_id: "create", values: { name: "Denied" } },
+      ]) {
         const response = await post(route, input);
         assert.equal(response.status(), 403);
-        assert.equal((await response.json()).error.code, "FORBIDDEN");
+        const body = await response.text();
+        assert.equal(JSON.parse(body).error.code, "FORBIDDEN");
+        assert.ok(!body.includes("Spring home") && !body.includes("plate-01.jpg"));
       }
     }
     assert.deepEqual(saved(), projects);
@@ -137,6 +164,10 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     const before = contentRows(data);
     await openPanel();
     await settings.getByText(/This version is no longer kept by EmDash/).waitFor();
+    await button("Inspect linked version").click();
+    await settings.getByText("Linked version unavailable").waitFor();
+    await settings.getByText(/No newer version or draft was substituted\./).waitFor();
+    await button("Close version view").click();
     await button("Remove from project").click();
     await until(() => saved().every(project => project.resources.length === 0), "removed old link");
     assert.deepEqual(contentRows(data), before);

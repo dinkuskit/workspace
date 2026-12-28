@@ -20,6 +20,15 @@
         { "slug": "title", "label": "Title", "type": "string", "required": true },
         { "slug": "layout", "label": "Layout", "type": "blocks", "validation": { "allowedTypes": ["store_hero"], "maxItems": 50 } }
       ]
+    },
+    {
+      "slug": "notes", "label": "Notes", "labelSingular": "Note",
+      "supports": ["drafts", "revisions"], "urlPattern": "/notes/{slug}",
+      "fields": [
+        { "slug": "title", "label": "Title", "type": "string", "required": true },
+        { "slug": "plate", "label": "Plate", "type": "string" },
+        { "slug": "caption", "label": "Caption", "type": "text" }
+      ]
     }
   ],
   "content": {
@@ -32,6 +41,16 @@
             { "_type": "store_hero", "_version": 1, "_key": "opener", "headline": "Everyday essentials", "deck": "Chosen by the shop." },
             { "_type": "store_hero", "_version": 1, "_key": "second", "headline": "Made to last", "deck": "Leave this block alone." }
           ]
+        }
+      }
+    ],
+    "notes": [
+      {
+        "id": "home-note", "slug": "home", "status": "published",
+        "data": {
+          "title": "Same-slug note",
+          "plate": "/media/plate-01.jpg",
+          "caption": ""
         }
       }
     ]
