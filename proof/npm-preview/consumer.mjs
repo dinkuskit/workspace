@@ -2,10 +2,24 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { workspace, resource } from "@dinkuskit/workspace";
 import { projectHistory } from "@dinkuskit/workspace/history";
-import { artifactsHistory, initializeArtifacts } from "@dinkuskit/workspace/artifacts";
+import {
+  artifactsHistory,
+  initializeArtifacts,
+  openArtifactsRepo,
+  withArtifactsHistory,
+} from "@dinkuskit/workspace/artifacts";
 import { mountProjects, mountSavedDesign } from "@dinkuskit/workspace/projects";
 
-for (const fn of [workspace, projectHistory, artifactsHistory, initializeArtifacts, mountProjects, mountSavedDesign]) {
+for (const fn of [
+  workspace,
+  projectHistory,
+  artifactsHistory,
+  initializeArtifacts,
+  openArtifactsRepo,
+  withArtifactsHistory,
+  mountProjects,
+  mountSavedDesign,
+]) {
   assert.equal(typeof fn, "function");
 }
 const ref = { v: 1, storeId: "shop", owner: "canvas", kind: "design", id: "home", revision: "r1" };

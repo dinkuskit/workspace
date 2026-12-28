@@ -50,9 +50,54 @@ export function artifactsHistory(options) {
 // Run once when provisioning a new history repository. The Git client
 // needs a resolvable default HEAD even when cloning a different branch.
 export async function initializeArtifacts(repo) {
-  const { defaultBranch } = await repo.info();
+  const { defaultBranch } = await repo.info().catch(unavailable);
   const staged = await stage(repo, "refs/heads/" + defaultBranch, null, null);
   await staged.advance();
+}
+
+// Open a request-scoped disposable handle from an Artifacts namespace binding.
+// On hosted Cloudflare Artifacts, namespace.create(name) returns metadata rather
+// than a repo handle, so callers must always acquire the handle via get(name)
+// and dispose it in a finally block.
+export async function openArtifactsRepo(namespace, name, { create = false, initialize = create } = {}) {
+  check(namespace && typeof namespace.get === "function", "History unavailable");
+  check(typeof name === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(name), "Invalid identifier");
+  if (create) {
+    check(typeof namespace.create === "function", "History unavailable");
+    await namespace.create(name).catch(unavailable);
+  }
+  const repo = await namespace.get(name).catch(unavailable);
+  if (!repo || typeof repo.info !== "function") {
+    repo?.[Symbol.dispose]?.();
+    unavailable();
+  }
+  if (initialize) {
+    try {
+      const { defaultBranch } = await repo.info();
+      check(typeof defaultBranch === "string" && defaultBranch.length > 0, "History unavailable");
+      const { refs } = await repo.listRefs({ prefix: "refs/heads/" + defaultBranch, limit: 100 });
+      if (!refs.some(r => r.shortName === defaultBranch)) {
+        await initializeArtifacts(repo);
+      }
+    } catch {
+      repo[Symbol.dispose]?.();
+      unavailable();
+    }
+  }
+  return repo;
+}
+
+// Run a single request-scoped history callback against a namespace-managed
+// Artifacts repository, always disposing the repo handle before returning.
+export async function withArtifactsHistory(options, fn) {
+  const { namespace, repoName, create = false, initialize = create, ...historyOptions } = options ?? {};
+  check(typeof fn === "function", "History unavailable");
+  const repo = await openArtifactsRepo(namespace, repoName, { create, initialize });
+  try {
+    return await fn(artifactsHistory({ ...historyOptions, repo }));
+  } finally {
+    repo[Symbol.dispose]?.();
+  }
 }
 
 // Transport errors may carry private details. Keep them out of host responses.
@@ -63,8 +108,8 @@ function unavailable() {
 async function stage(repo, branch, text, current) {
   const ref = branch.slice("refs/heads/".length);
   const local = { fs, dir: "/tmp/" + crypto.randomUUID() };
-  const { remote: url } = await repo.info();
-  const { plaintext } = await repo.createToken("write", 120);
+  const { remote: url } = await repo.info().catch(unavailable);
+  const { plaintext } = await repo.createToken("write", 120).catch(unavailable);
   const remote = {
     ...local, http, url, ref,
     onAuth: () => ({ username: "x", password: plaintext.split("?expires=")[0] }),
