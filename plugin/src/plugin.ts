@@ -19,6 +19,8 @@ interface Project {
 }
 
 type CollectionMap = Record<string, string>;
+type Version = Pick<Design, "id" | "revision">;
+type EditorEntry = { id: string; collection: string };
 type CurrentEntry = Awaited<ReturnType<NonNullable<PluginContext["content"]>["get"]>>;
 
 const DEFAULT_COLLECTION = "pages";
@@ -37,11 +39,18 @@ const design = (id: string, revision: string): Design =>
 const isCollectionSlug = (value: unknown): value is string =>
   typeof value === "string" && COLLECTION_SLUG.test(value);
 
-const collectionOf = (map: CollectionMap, id: string): string =>
-  isCollectionSlug(map[id]) ? map[id]! : DEFAULT_COLLECTION;
+// Entry IDs are local to a collection. Each published revision has its own
+// EmDash ID and neither part of the Resource identity can contain a colon.
+const versionKey = (ref: Version) => `${ref.id}:${ref.revision}`;
+const collectionOf = (map: CollectionMap, ref: Version) => map[versionKey(ref)] ?? DEFAULT_COLLECTION;
+const matchesEntry = (map: CollectionMap, ref: Version, entry: EditorEntry) =>
+  ref.id === entry.id && collectionOf(map, ref) === entry.collection;
 
 const nounOf = (collection: string) => collection === DEFAULT_COLLECTION ? "page" : "entry";
-const openLabelOf = (collection: string) => `Open current ${nounOf(collection)}`;
+const openLink = (collection: string, id: string) => ({
+  type: "link" as const, label: `Open current ${nounOf(collection)}`,
+  target: { kind: "content" as const, collection, id },
+});
 
 async function collectionMap(ctx: PluginContext): Promise<CollectionMap> {
   const row = await ctx.storage.projects!.get(COLLECTIONS_KEY) as { map?: CollectionMap } | null;
@@ -54,7 +63,8 @@ async function collectionMap(ctx: PluginContext): Promise<CollectionMap> {
   return out;
 }
 
-async function recordCollection(ctx: PluginContext, entryId: string, collection: string): Promise<CollectionMap> {
+async function recordCollection(ctx: PluginContext, ref: Version, collection: string): Promise<CollectionMap> {
+  const key = versionKey(ref);
   if (!isCollectionSlug(collection)) throw new Error("Invalid collection");
   for (let attempt = 0; attempt < 3; attempt++) {
     const row = await ctx.storage.projects!.getVersioned(COLLECTIONS_KEY) as
@@ -65,21 +75,25 @@ async function recordCollection(ctx: PluginContext, entryId: string, collection:
         if (isCollectionSlug(slug)) current[id] = slug;
       }
     }
-    const existing = current[entryId];
+    const existing = current[key];
     if (existing === collection) return current;
     if (existing && existing !== collection) {
-      throw new Error("Entry identity already belongs to another collection");
+      throw new Error("Version already belongs to another collection");
     }
     if (collection === DEFAULT_COLLECTION && !existing) return current;
-    const next = { ...current, [entryId]: collection };
+    const next = { ...current, [key]: collection };
     const result = await ctx.storage.projects!.compareAndSet(COLLECTIONS_KEY, row?.revision ?? null, { map: next });
     if (result.applied) return next;
   }
   throw new Error("Collections changed. Try again.");
 }
 
-const revisionOf = (ctx: PluginContext, collection: string, ref: Design) =>
-  ctx.content!.getRevision!(collection, ref.id, ref.revision);
+// A removed collection can reject both calls. Leave its links removable
+// without treating a failed lookup as evidence that a revision was pruned.
+const currentEntry = (ctx: PluginContext, collection: string, id: string) =>
+  ctx.content!.get(collection, id).catch(() => undefined);
+const revisionOf = (ctx: PluginContext, collection: string, ref: Version) =>
+  ctx.content!.getRevision!(collection, ref.id, ref.revision).catch(() => undefined);
 
 function projects(ctx: PluginContext, map: CollectionMap) {
   return workspace({
@@ -89,7 +103,7 @@ function projects(ctx: PluginContext, map: CollectionMap) {
     // ran. Every editor shares the site's projects.
     authorize: async () => true,
     resolve: async (ref: Design) =>
-      ref.kind === "design" && await revisionOf(ctx, collectionOf(map, ref.id), ref) !== null,
+      ref.kind === "design" && Boolean(await revisionOf(ctx, collectionOf(map, ref), ref)),
     resolveSaved: undefined,
   });
 }
@@ -146,10 +160,11 @@ async function describe(
   ctx: PluginContext,
   collection: string,
   ref: Design,
-  current: CurrentEntry,
+  current: CurrentEntry | undefined,
 ): Promise<string> {
   const noun = nounOf(collection);
   const revision = await revisionOf(ctx, collection, ref);
+  if (revision === undefined) return `Linked version unavailable (${collection}). Try again or remove the link.`;
   if (!revision) {
     return `This version is no longer kept by EmDash (${collection}). Removing this link leaves the ${noun} unchanged.`;
   }
@@ -165,7 +180,7 @@ async function describe(
   if (!current.liveRevisionId) {
     return `${prefix} Currently unpublished in EmDash; this link stays on the earlier version.`;
   }
-  const liveRevision = await ctx.content!.getRevision!(collection, ref.id, current.liveRevisionId);
+  const liveRevision = await revisionOf(ctx, collection, { id: ref.id, revision: current.liveRevisionId });
   const liveTitle = liveRevision ? titleForList(liveRevision.data) : undefined;
   const draftNote = hasDraft ? " (with unpublished changes in the editor)" : "";
   if (liveTitle && liveTitle !== linkedTitle) {
@@ -190,17 +205,19 @@ async function inspectBlocks(
       { type: "actions", elements: [closeButton] },
     ];
   }
-  const collection = collectionOf(map, ref.id);
+  const collection = collectionOf(map, ref);
   const noun = nounOf(collection);
   const [revision, current] = await Promise.all([
     revisionOf(ctx, collection, ref),
-    ctx.content!.get(collection, ref.id),
+    currentEntry(ctx, collection, ref.id),
   ]);
   if (!revision) {
     return [
       { type: "header", text: "Linked version unavailable" },
       context(
-        `Revision ${ref.revision} (${collection}, entry ${ref.id}) is no longer kept by EmDash. No newer version or draft was substituted.`
+        revision === undefined
+          ? `Could not load this version from ${collection}. No newer version or draft was substituted.`
+          : `Revision ${ref.revision} (${collection}, entry ${ref.id}) is no longer kept by EmDash. No newer version or draft was substituted.`
       ),
       { type: "actions", elements: [closeButton] },
     ];
@@ -214,10 +231,11 @@ async function inspectBlocks(
   } else if (current.liveRevisionId === ref.revision) {
     liveTitle = `${linkedTitle} (matches linked version)`;
   } else {
-    const liveRevision = await ctx.content!.getRevision!(collection, ref.id, current.liveRevisionId);
+    const liveRevision = await revisionOf(ctx, collection, { id: ref.id, revision: current.liveRevisionId });
     liveTitle = liveRevision ? fieldState(liveRevision.data, "title") : "Unavailable revision";
   }
-  const draftState = current?.draftRevisionId ? "Unpublished draft in editor" : "No unpublished draft";
+  const draftState = !current ? "Unavailable in EmDash"
+    : current.draftRevisionId ? "Unpublished draft in editor" : "No unpublished draft";
   const fields: Array<{ label: string; value: string }> = [
     { label: "Project", value: project.name },
     { label: "Collection", value: collection },
@@ -234,19 +252,15 @@ async function inspectBlocks(
   const extraNote = extraKeys.length > MAX_INSPECT_FIELDS
     ? ` Showing first ${MAX_INSPECT_FIELDS} of ${extraKeys.length} recorded fields.`
     : "";
+  const link = current ? openLink(collection, ref.id) : undefined;
+  const editNote = link ? ` Use ${link.label} to edit today's version.` : "";
   return [
     { type: "header", text: "Linked version (read-only)" },
     context(
-      `Recorded snapshot from ${formatUtc(revision.createdAt)}. Viewing this does not edit the ${noun}. Use ${openLabelOf(collection)} to edit today's version.${extraNote}`
+      `Recorded snapshot from ${formatUtc(revision.createdAt)}. Viewing this does not edit the ${noun}.${editNote}${extraNote}`
     ),
     { type: "fields", fields },
-    {
-      type: "actions",
-      elements: [
-        { type: "link", label: openLabelOf(collection), target: { kind: "content", collection, id: ref.id } },
-        closeButton,
-      ],
-    },
+    { type: "actions", elements: link ? [link, closeButton] : [closeButton] },
     { type: "divider" },
   ];
 }
@@ -270,7 +284,7 @@ const projectName = (value: unknown) =>
 async function act(
   ctx: PluginContext,
   input: Interaction | undefined,
-  entry?: { id: string; collection: string },
+  entry?: EditorEntry,
 ): Promise<ActionResult> {
   if (input?.type === "block_action" && input.action_id === "inspect") {
     const link = linkValue.safeParse(input.value);
@@ -282,10 +296,10 @@ async function act(
   let map = await collectionMap(ctx);
   if (input?.type === "block_action" && input.action_id === "remove") {
     const link = linkValue.safeParse(input.value);
-    if (!link.success) return {};
+    if (!link.success || (entry && !matchesEntry(map, link.data, entry))) return {};
     const bound = projects(ctx, map);
     await bound.remove(link.data.project, design(link.data.id, link.data.revision));
-    const noun = nounOf(collectionOf(map, link.data.id));
+    const noun = nounOf(collectionOf(map, link.data));
     return { toast: done(`Removed from the project. The ${noun} and its published version were not changed.`) };
   }
   if (input?.type !== "form_submit") return {};
@@ -302,16 +316,17 @@ async function act(
   // Published revisions only. EmDash replaces an autosaved one on the next edit.
   const revision = (await ctx.content!.get(entry.collection, entry.id))?.liveRevisionId;
   if (!revision) return { toast: failed(`Publish this ${noun} before adding it to a project.`) };
-  map = await recordCollection(ctx, entry.id, entry.collection);
+  const ref = design(entry.id, revision);
+  map = await recordCollection(ctx, ref, entry.collection);
   const bound = projects(ctx, map);
-  await bound.add(creating ? await bound.create(name!) : String(input.values.project), design(entry.id, revision));
+  await bound.add(creating ? await bound.create(name!) : String(input.values.project), ref);
   return { toast: done("Linked the current published version. Later edits will not move this link.") };
 }
 
 async function attempt(
   ctx: PluginContext,
   input: Interaction | undefined,
-  entry?: { id: string; collection: string },
+  entry?: EditorEntry,
 ): Promise<ActionResult> {
   try {
     return await act(ctx, input, entry);
@@ -340,19 +355,19 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
   const [all, map, current] = await Promise.all([
     allProjects(ctx),
     collectionMap(ctx),
-    ctx.content!.get(entry.collection, entry.id),
+    currentEntry(ctx, entry.collection, entry.id),
   ]);
   const blocks: Block[] = [];
-  if (inspect && inspect.id === entry.id) {
+  if (inspect && matchesEntry(map, inspect, entry)) {
     blocks.push(...await inspectBlocks(ctx, all, map, inspect));
   }
   let linkedCount = 0;
   for (const { id, name, resources } of all) {
-    for (const ref of resources.filter(candidate => candidate.id === entry.id)) {
+    for (const ref of resources.filter(candidate => matchesEntry(map, candidate, entry))) {
       linkedCount++;
       blocks.push(
         { type: "section", text: name },
-        context(await describe(ctx, collectionOf(map, ref.id), ref, current)),
+        context(await describe(ctx, entry.collection, ref, current)),
         { type: "actions", elements: [inspectButton(id, ref), removeButton(id, ref)] },
       );
     }
@@ -362,7 +377,11 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
       `This ${noun} is not in a project. Adding links its published version only — draft edits are skipped, and later changes won't move the link.`
     ));
   }
-  if (!current?.liveRevisionId) {
+  if (!current) {
+    blocks.push(context(`The current ${noun} is unavailable in EmDash. Try again later.`));
+    return { blocks, ...(toast && { toast }) };
+  }
+  if (!current.liveRevisionId) {
     blocks.push(context(`Publish this ${noun} first to link it. Only published versions can be added to a project.`));
   }
   if (all.length) {
@@ -382,12 +401,12 @@ async function editorPanel(route: SandboxedRouteContext, ctx: PluginContext): Pr
 async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promise<BlockResponse> {
   const { toast, inspect } = await attempt(ctx, interactionInput.safeParse(route.input).data);
   const [all, map] = await Promise.all([allProjects(ctx), collectionMap(ctx)]);
-  const entries = new Map<string, Promise<CurrentEntry>>();
+  const entries = new Map<string, Promise<CurrentEntry | undefined>>();
   const currentOf = (collection: string, id: string) => {
     const key = `${collection}:${id}`;
     let pending = entries.get(key);
     if (!pending) {
-      pending = ctx.content!.get(collection, id);
+      pending = currentEntry(ctx, collection, id);
       entries.set(key, pending);
     }
     return pending;
@@ -411,10 +430,11 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
       blocks.push(context("No linked entries yet. Open an entry editor and choose Projects to link its published version."));
     }
     for (const ref of resources) {
-      const collection = collectionOf(map, ref.id);
+      const collection = collectionOf(map, ref);
+      const current = await currentOf(collection, ref.id);
       blocks.push({
-        type: "section", text: await describe(ctx, collection, ref, await currentOf(collection, ref.id)),
-        accessory: { type: "link", label: openLabelOf(collection), target: { kind: "content", collection, id: ref.id } },
+        type: "section", text: await describe(ctx, collection, ref, current),
+        accessory: current ? openLink(collection, ref.id) : undefined,
       }, { type: "actions", elements: [inspectButton(id, ref), removeButton(id, ref)] });
     }
   }
