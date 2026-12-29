@@ -107,9 +107,10 @@ Use the same `inspect`, expected head and retry rules as above. A save uses a sh
 
 ## EmDash plugin
 
-[`plugin/`](../plugin) is a separate sandboxed plugin for EmDash 1.8.0 that runs without another app, Canvas, an assistant or a hosted service. It adds a **Projects** panel to the editor for `pages` and a **Projects** page to the admin.
+[`plugin/`](../plugin) is a separate sandboxed plugin for EmDash 1.8.0 that runs without another app, Canvas, an assistant or a hosted service. It adds a **Projects** panel to entry editors across collections, including custom collections, and a **Projects** page to the admin.
 
-- An editor can create a project and add the page's **published version**. The link is a Design Resource with that exact revision, so later edits do not move it. Unpublished autosaves are not linked because EmDash deletes each one on the next edit. EmDash can also prune old revisions. Such a link stays in the project, marked as no longer kept, until someone removes it.
+- An editor can create a project and link an entry's **published version** when EmDash supplies a live revision. The link is a Design Resource with that exact revision, so later edits do not move it. Unpublished autosaves are not linked because EmDash deletes each one on the next edit. EmDash can also prune old revisions. Such a link stays in the project, marked as no longer kept, until someone removes it.
+- **Inspect linked version** shows the recorded title and up to 20 other fields from that revision alongside the current published title and draft status. **Open current page** or **Open current entry** takes you to the editor. If the collection disappears, you can still remove its link.
 - **Remove from project** deletes the link only. The plugin can read content and revisions, but cannot write or publish. Removing the plugin leaves pages and drafts as they were.
 - Everyone with EmDash's `content:edit_any` permission shares the same projects. Project-specific permissions need the host library above.
 
