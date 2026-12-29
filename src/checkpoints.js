@@ -58,10 +58,11 @@ export function checkpoints(options, backend) {
     return read(commit);
   }
 
-  async function save(input, expected) {
+  async function save(input, expected, saveOptions = {}) {
     if (expected !== null) oid(expected);
     await access("edit");
-    const data = await manifest(input);
+    const pinnedTemplate = saveOptions.template === undefined ? undefined : oid(saveOptions.template);
+    const data = await manifest(input, pinnedTemplate);
     const text = JSON.stringify(data);
     const current = await head();
     if (current && (await backend.read(current)).text === text) {
@@ -74,6 +75,15 @@ export function checkpoints(options, backend) {
     check(staged.text === text && staged.previous === current);
     const confirmed = await read(oid(staged.commit), staged);
     await access("edit");
+    if (typeof saveOptions.beforeAdvance === "function") {
+      await saveOptions.beforeAdvance({
+        branch,
+        commit: confirmed.commit,
+        previous: current,
+        text,
+        record: confirmed,
+      });
+    }
     try {
       await staged.advance();
     } catch (error) {
