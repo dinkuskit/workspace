@@ -657,13 +657,14 @@ test("interrupted save, lost response, and duplicate retry never acknowledge par
   );
 
   // Partial/unconfirmed save was NOT acknowledged in latestConfirmed!
-  const midStatus = await editor.status();
-  assert.equal(midStatus.commit, saveA.commit);
-  assert.equal(midStatus.version, 7);
+  const [rawStateEntry] = [...stateStorage.rows.values()];
+  assert.equal(rawStateEntry.value.latestConfirmed.commit, saveA.commit);
+  assert.equal(rawStateEntry.value.latestConfirmed.version, 7);
+  assert.equal(Object.keys(rawStateEntry.value.pending).length, 1);
   // Cold history already has commit B (2 commits total).
   assert.equal(git("rev-list", "--count", "--all"), "2");
 
-  // Retrying with the SAME idempotencyKey recovers and confirms the exact commit
+  // Retrying with the SAME idempotencyKey reconciles and confirms the exact commit
   // WITHOUT creating a duplicate checkpoint!
   const recoveredSaveB = await editor.save({
     design: b,
@@ -778,4 +779,498 @@ test("revoked editor and unlinked resource are denied on reopen, recover, rollba
   assert.equal(ok.source, "snapshot");
   assert.equal(ok.writerGeneration, 2);
   assert.equal(manifestDigest(ok.checkpoint), saveB.manifestDigest);
+});
+
+test("mandatory Resource authorization blocks omitted bindings, snapshot fast-path, and receipt replays", async () => {
+  const { bind, ws, projectId, baseInputs, stateStorage, projectStorage, now } = await fixture();
+  const history = projectHistory({ ...baseInputs, projectId });
+
+  // Constructing projectRecovery without storage or resolve fails closed.
+  assert.throws(
+    () => projectRecovery({
+      storeId: "shop",
+      projectId,
+      history,
+      stateStorage,
+      authorize: () => true,
+    }),
+    err => err instanceof RecoveryError && err.code === "INVALID_RESOURCE_BINDING",
+  );
+  assert.throws(
+    () => projectRecovery({
+      storeId: "shop",
+      projectId,
+      history,
+      stateStorage,
+      authorize: () => true,
+      storage: projectStorage,
+    }),
+    err => err instanceof RecoveryError && err.code === "INVALID_RESOURCE_BINDING",
+  );
+
+  let allowResolve = true;
+  const editor = bind({ resolve: ref => allowResolve && baseInputs.resolve(ref) });
+
+  const lease = await editor.lease();
+  const saveA = await editor.save({
+    design: a,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+    idempotencyKey: "res-save-a",
+  });
+  const saveB = await editor.save({
+    design: b,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: saveA.commit,
+    idempotencyKey: "res-save-b",
+  });
+  const rbA = await editor.rollback({
+    targetCommit: saveA.commit,
+    idempotencyKey: "res-rb-a",
+  });
+
+  const snapA = createSnapshotCandidate({
+    storeId: "shop",
+    projectId,
+    image: "runtime-v2",
+    checkpoint: rbA,
+    createdAt: now(),
+    ttlMs: 60_000,
+  });
+
+  // Revoking Resource visibility (while project edit access stays true) blocks
+  // snapshot fast-path recovery, save receipt replay, and rollback receipt replay.
+  allowResolve = false;
+  let snapshotApplied = false;
+  const beforeDenied = await editor.status();
+  await assert.rejects(
+    editor.recover({
+      snapshot: snapA,
+      applySnapshot: () => { snapshotApplied = true; },
+    }),
+    /Resource unavailable/,
+  );
+  assert.equal(snapshotApplied, false);
+  assert.equal((await editor.status()).writerGeneration, beforeDenied.writerGeneration);
+
+  await assert.rejects(
+    editor.save({
+      design: b,
+      writerGeneration: 1,
+      expectedVersion: 7,
+      nextVersion: 8,
+      expectedCommit: saveA.commit,
+      idempotencyKey: "res-save-b",
+    }),
+    /Resource unavailable/,
+  );
+  await assert.rejects(
+    editor.rollback({
+      targetCommit: saveA.commit,
+      idempotencyKey: "res-rb-a",
+    }),
+    /Resource unavailable/,
+  );
+
+  // Unlinking the Design from the project likewise blocks snapshot fast-path and receipt replay.
+  allowResolve = true;
+  await ws.remove(projectId, a);
+  await assert.rejects(
+    editor.recover({
+      snapshot: snapA,
+      applySnapshot: () => { snapshotApplied = true; },
+    }),
+    /Resource unavailable/,
+  );
+  assert.equal(snapshotApplied, false);
+  await assert.rejects(
+    editor.rollback({
+      targetCommit: saveA.commit,
+      idempotencyKey: "res-rb-a",
+    }),
+    /Resource unavailable/,
+  );
+
+  // Re-linking restores access cleanly.
+  await ws.add(projectId, a);
+  const replayed = await editor.rollback({
+    targetCommit: saveA.commit,
+    idempotencyKey: "res-rb-a",
+  });
+  assert.deepEqual(replayed, rbA);
+});
+
+test("recover fences paused pending advances before retiring a generation so Git never diverges from state", async () => {
+  const { bind, git, stateStorage, projectId, now } = await fixture();
+  const primary = bind();
+  const lease = await primary.lease();
+  const saveA = await primary.save({
+    design: a,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+  });
+
+  // Pause staleWriter immediately AFTER persisting its pending reservation in
+  // stateStorage and BEFORE staged.advance() executes in Git.
+  const pendingPersisted = Promise.withResolvers();
+  const releasePausedSave = Promise.withResolvers();
+  let pausedOnce = false;
+
+  const pausingStateStorage = {
+    getVersioned: key => stateStorage.getVersioned(key),
+    async compareAndSet(key, expected, value) {
+      const res = await stateStorage.compareAndSet(key, expected, value);
+      if (res.applied && !pausedOnce && Object.keys(value.pending ?? {}).length > 0) {
+        pausedOnce = true;
+        pendingPersisted.resolve();
+        await releasePausedSave.promise;
+      }
+      return res;
+    },
+  };
+
+  const pausedEditor = bind({ stateStorage: pausingStateStorage });
+  const pausedSavePromise = pausedEditor.save({
+    design: b,
+    writerGeneration: 1,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: saveA.commit,
+    idempotencyKey: "paused-before-advance",
+  });
+
+  await pendingPersisted.promise;
+
+  // Run recover() WITH a valid snapshot while pausedSave holds pending in stateStorage.
+  const snapA = createSnapshotCandidate({
+    storeId: "shop",
+    projectId,
+    image: "runtime-v2",
+    checkpoint: saveA,
+    createdAt: now(),
+    ttlMs: 60_000,
+  });
+  const recovered = await primary.recover({
+    snapshot: snapA,
+    applySnapshot: (_snap, checkpoint) => ({ appliedCommit: checkpoint.commit }),
+  });
+  assert.equal(recovered.source, "snapshot");
+  assert.equal(recovered.writerGeneration, 2);
+  assert.equal(recovered.checkpoint.version, 7);
+  assert.notEqual(recovered.checkpoint.commit, saveA.commit);
+  assert.equal(recovered.checkpoint.previous, saveA.commit);
+  assert.equal(recovered.target.appliedCommit, recovered.checkpoint.commit);
+
+  // Release paused save: Git rejects its stale update-ref atomically, and save
+  // reports WRITER_GENERATION_RETIRED without diverging Git from latestConfirmed.
+  releasePausedSave.resolve();
+  await assert.rejects(
+    pausedSavePromise,
+    err => err instanceof RecoveryError && err.code === "WRITER_GENERATION_RETIRED",
+  );
+
+  const afterRaceStatus = await primary.status();
+  assert.equal(afterRaceStatus.commit, recovered.checkpoint.commit);
+  assert.equal(afterRaceStatus.writerGeneration, 2);
+  assert.equal(git("rev-list", "--count", "--all"), "2");
+
+  // Subsequent saves under generation 2 and cold recoveries proceed cleanly!
+  const nextSave = await primary.save({
+    design: c,
+    writerGeneration: 2,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: recovered.checkpoint.commit,
+    idempotencyKey: "post-fence-save",
+  });
+  assert.equal(nextSave.version, 8);
+  assert.equal(nextSave.previous, recovered.checkpoint.commit);
+  assert.equal(git("rev-list", "--count", "--all"), "3");
+
+  const nextRecover = await primary.recover();
+  assert.equal(nextRecover.source, "cold-history");
+  assert.equal(nextRecover.writerGeneration, 3);
+  assert.equal(nextRecover.checkpoint.commit, nextSave.commit);
+});
+
+test("reconcilePending resolves advanced rollback and unkeyed save after final CAS failure", async () => {
+  const { bind, git, stateStorage } = await fixture();
+  const editor = bind();
+  const lease = await editor.lease();
+  const saveA = await editor.save({
+    design: a,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+  });
+
+  // 1. Unkeyed save advances Git and crashes before final state CAS.
+  let unkeyedCasCalls = 0;
+  const unkeyedCrashEditor = bind({
+    stateStorage: {
+      getVersioned: key => stateStorage.getVersioned(key),
+      async compareAndSet(key, expected, value) {
+        unkeyedCasCalls++;
+        if (unkeyedCasCalls === 2) throw new Error("Crash before final save CAS");
+        return stateStorage.compareAndSet(key, expected, value);
+      },
+    },
+  });
+  await assert.rejects(
+    unkeyedCrashEditor.save({
+      design: b,
+      writerGeneration: 1,
+      expectedVersion: 7,
+      nextVersion: 8,
+      expectedCommit: saveA.commit,
+    }),
+    /Crash before final save CAS/,
+  );
+
+  // Raw independent state still points to saveA, while Git already advanced to B.
+  const [rawAfterUnkeyed] = [...stateStorage.rows.values()];
+  assert.equal(rawAfterUnkeyed.value.latestConfirmed.commit, saveA.commit);
+  assert.equal(git("rev-list", "--count", "--all"), "2");
+
+  // recover() reconciles the advanced unkeyed save instead of failing with head mismatch!
+  const recAfterUnkeyed = await editor.recover();
+  assert.equal(recAfterUnkeyed.source, "cold-history");
+  assert.equal(recAfterUnkeyed.checkpoint.version, 8);
+  assert.deepEqual(recAfterUnkeyed.checkpoint.design, b);
+  assert.equal(recAfterUnkeyed.writerGeneration, 2);
+
+  // 2. Rollback advances Git and crashes before final state CAS.
+  let rbCasCalls = 0;
+  const rbCrashEditor = bind({
+    stateStorage: {
+      getVersioned: key => stateStorage.getVersioned(key),
+      async compareAndSet(key, expected, value) {
+        rbCasCalls++;
+        if (rbCasCalls === 2) throw new Error("Crash before final rollback CAS");
+        return stateStorage.compareAndSet(key, expected, value);
+      },
+    },
+  });
+  await assert.rejects(
+    rbCrashEditor.rollback({
+      targetCommit: saveA.commit,
+      idempotencyKey: "rb-crash-key",
+    }),
+    /Crash before final rollback CAS/,
+  );
+
+  const [rawAfterRb] = [...stateStorage.rows.values()];
+  assert.equal(rawAfterRb.value.latestConfirmed.commit, recAfterUnkeyed.checkpoint.commit);
+  assert.equal(rawAfterRb.value.writerGeneration, 2);
+  assert.equal(git("rev-list", "--count", "--all"), "3");
+
+  // Retrying rollback reconciles the advanced rollback commit without creating a duplicate!
+  const reconciledRb = await editor.rollback({
+    targetCommit: saveA.commit,
+    idempotencyKey: "rb-crash-key",
+  });
+  assert.equal(reconciledRb.version, 7);
+  assert.equal(reconciledRb.writerGeneration, 3);
+  assert.equal(reconciledRb.restoredFrom, saveA.commit);
+  assert.equal(git("rev-list", "--count", "--all"), "3");
+
+  // Subsequent save under generation 3 proceeds cleanly!
+  const saveAfterRb = await editor.save({
+    design: c,
+    writerGeneration: 3,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: reconciledRb.commit,
+  });
+  assert.equal(saveAfterRb.version, 8);
+  assert.equal(saveAfterRb.previous, reconciledRb.commit);
+  assert.equal(git("rev-list", "--count", "--all"), "4");
+});
+
+test("deliberate rollback appends a new linear audit commit even when target content matches current head", async () => {
+  const { bind, git } = await fixture();
+  const editor = bind();
+  const lease = await editor.lease();
+
+  // Build A(v7) -> B(v8) -> A(v9) so head manifest content equals A(v7).
+  const saveA7 = await editor.save({
+    design: a,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+  });
+  const saveB8 = await editor.save({
+    design: b,
+    writerGeneration: 1,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: saveA7.commit,
+  });
+  const saveA9 = await editor.save({
+    design: a,
+    writerGeneration: 1,
+    expectedVersion: 8,
+    nextVersion: 9,
+    expectedCommit: saveB8.commit,
+  });
+  assert.equal(git("rev-list", "--count", "--all"), "3");
+
+  // Roll back to A(v7) even though A(v9) at head has identical manifest bytes.
+  const rbToA7 = await editor.rollback({
+    targetCommit: saveA7.commit,
+    idempotencyKey: "rb-same-content-a7",
+  });
+  assert.notEqual(rbToA7.commit, saveA9.commit);
+  assert.equal(rbToA7.previous, saveA9.commit);
+  assert.equal(rbToA7.version, 7);
+  assert.equal(rbToA7.writerGeneration, 2);
+  assert.equal(rbToA7.restoredFrom, saveA7.commit);
+  assert.equal(git("rev-list", "--count", "--all"), "4");
+  assert.equal(git("rev-parse", rbToA7.commit + "^"), saveA9.commit);
+
+  // Rolling back to saveA9 proves its recorded version (9) was NOT overwritten!
+  const rbToA9 = await editor.rollback({
+    targetCommit: saveA9.commit,
+    idempotencyKey: "rb-to-a9",
+  });
+  assert.notEqual(rbToA9.commit, rbToA7.commit);
+  assert.equal(rbToA9.previous, rbToA7.commit);
+  assert.equal(rbToA9.version, 9);
+  assert.equal(rbToA9.writerGeneration, 3);
+  assert.equal(git("rev-list", "--count", "--all"), "5");
+});
+
+test("prototype property names work safely as idempotency keys on save and rollback", async () => {
+  const { bind, git } = await fixture();
+  const editor = bind();
+  const lease = await editor.lease();
+
+  // Save with "constructor" as idempotencyKey.
+  const saveA = await editor.save({
+    design: a,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+    idempotencyKey: "constructor",
+  });
+  assert.deepEqual(
+    await editor.save({
+      design: a,
+      writerGeneration: 1,
+      expectedVersion: 0,
+      nextVersion: 7,
+      expectedCommit: null,
+      idempotencyKey: "constructor",
+    }),
+    saveA,
+  );
+
+  // Save with "toString" as idempotencyKey.
+  const saveB = await editor.save({
+    design: b,
+    writerGeneration: 1,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: saveA.commit,
+    idempotencyKey: "toString",
+  });
+  assert.deepEqual(
+    await editor.save({
+      design: b,
+      writerGeneration: 1,
+      expectedVersion: 7,
+      nextVersion: 8,
+      expectedCommit: saveA.commit,
+      idempotencyKey: "toString",
+    }),
+    saveB,
+  );
+
+  // Rollback with "__proto__" as idempotencyKey.
+  const rbA = await editor.rollback({
+    targetCommit: saveA.commit,
+    idempotencyKey: "__proto__",
+  });
+  assert.deepEqual(
+    await editor.rollback({
+      targetCommit: saveA.commit,
+      idempotencyKey: "__proto__",
+    }),
+    rbA,
+  );
+
+  // Conflicting reuse of "constructor" and "__proto__" still fails with IDEMPOTENCY_CONFLICT.
+  await assert.rejects(
+    editor.save({
+      design: c,
+      writerGeneration: 1,
+      expectedVersion: 0,
+      nextVersion: 7,
+      expectedCommit: null,
+      idempotencyKey: "constructor",
+    }),
+    err => err instanceof RecoveryError && err.code === "IDEMPOTENCY_CONFLICT",
+  );
+  await assert.rejects(
+    editor.rollback({
+      targetCommit: saveB.commit,
+      idempotencyKey: "__proto__",
+    }),
+    err => err instanceof RecoveryError && err.code === "IDEMPOTENCY_CONFLICT",
+  );
+
+  assert.equal(git("rev-list", "--count", "--all"), "3");
+  assert.equal(({}).commit, undefined);
+});
+
+test("uncertain advance error retains pending metadata so subsequent recovery reconciles without divergence", async () => {
+  const { bind, git, baseInputs, projectId } = await fixture();
+  const realHistory = projectHistory({ ...baseInputs, projectId });
+  const editor = bind({ history: realHistory });
+  const lease = await editor.lease();
+  const saveA = await editor.save({
+    design: a,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+  });
+
+  // Simulate an uncertain transport drop AFTER Git actually updated the branch.
+  const flakyHistory = {
+    head: () => realHistory.head(),
+    open: commit => realHistory.open(commit),
+    async save(ref, expected, opts) {
+      await realHistory.save(ref, expected, opts);
+      throw new Error("Simulated transport timeout after push");
+    },
+  };
+  const flakyEditor = bind({ history: flakyHistory });
+  await assert.rejects(
+    flakyEditor.save({
+      design: b,
+      writerGeneration: 1,
+      expectedVersion: 7,
+      nextVersion: 8,
+      expectedCommit: saveA.commit,
+    }),
+    /Simulated transport timeout/,
+  );
+
+  // Git has 2 commits; subsequent recover() reconciles pending commit B cleanly!
+  assert.equal(git("rev-list", "--count", "--all"), "2");
+  const recovered = await editor.recover();
+  assert.equal(recovered.source, "cold-history");
+  assert.equal(recovered.checkpoint.version, 8);
+  assert.deepEqual(recovered.checkpoint.design, b);
+  assert.equal(recovered.writerGeneration, 2);
 });

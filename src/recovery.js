@@ -3,6 +3,7 @@ import { resource, workspace } from "./index.js";
 
 const MAX_RECEIPTS = 64;
 const MAX_COMMIT_VERSIONS = 256;
+const MAX_PENDING = 16;
 
 export class RecoveryError extends Error {
   constructor(code, message, details = undefined) {
@@ -15,6 +16,41 @@ export class RecoveryError extends Error {
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function getOwn(map, key) {
+  return map && typeof key === "string" && Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+function toNullProtoMap(obj) {
+  const out = Object.create(null);
+  if (isPlainObject(obj)) {
+    for (const key of Object.keys(obj)) {
+      out[key] = obj[key];
+    }
+  }
+  return out;
+}
+
+function setAndPruneMap(map, key, value, limit, keepKey = null) {
+  const next = toNullProtoMap(map);
+  next[key] = value;
+  const keys = Object.keys(next);
+  if (keys.length <= limit) return next;
+  const out = Object.create(null);
+  for (const k of keys.slice(keys.length - limit)) {
+    out[k] = next[k];
+  }
+  if (keepKey && Object.hasOwn(next, keepKey)) {
+    out[keepKey] = next[keepKey];
+  }
+  return out;
+}
+
+function deleteOwnKey(map, key) {
+  const next = toNullProtoMap(map);
+  delete next[key];
+  return next;
 }
 
 function isIdentifier(value) {
@@ -45,7 +81,7 @@ function parseTimestamp(value) {
 function canonicalize(value) {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(canonicalize);
-  const out = {};
+  const out = Object.create(null);
   for (const key of Object.keys(value).sort()) {
     if (value[key] !== undefined) out[key] = canonicalize(value[key]);
   }
@@ -380,19 +416,25 @@ export async function validateSnapshotCandidate(snapshot, context) {
   return { ok: true, manifestDigest: snapshot.manifestDigest };
 }
 
-function pruneMap(map, limit, keepKey = null) {
-  const entries = Object.entries(map);
-  if (entries.length <= limit) return { ...map };
-  const trimmed = entries.slice(entries.length - limit);
-  const out = Object.fromEntries(trimmed);
-  if (keepKey && Object.prototype.hasOwnProperty.call(map, keepKey)) {
-    out[keepKey] = map[keepKey];
-  }
-  return out;
-}
-
 function freezeRecord(record) {
   return Object.freeze({ ...record, design: Object.freeze({ ...record.design }) });
+}
+
+function normalizePendingMap(raw) {
+  const out = Object.create(null);
+  if (raw === null || raw === undefined) return out;
+  if (!isPlainObject(raw)) return null;
+  // Backwards compatibility with single-entry pending format if present.
+  if (typeof raw.commit === "string" && isOid(raw.commit) && typeof raw.op === "string") {
+    out[raw.commit] = raw;
+    return out;
+  }
+  for (const key of Object.keys(raw)) {
+    const entry = raw[key];
+    if (!isOid(key) || !isPlainObject(entry) || entry.commit !== key) return null;
+    out[key] = entry;
+  }
+  return out;
 }
 
 // Independent external writer-generation & cold/snapshot recovery layer.
@@ -433,14 +475,28 @@ export function projectRecovery(options) {
   if (typeof authorize !== "function") {
     throw new RecoveryError("INVALID_AUTHORIZE", "Authorization callback is required.");
   }
+  if (
+    !storage ||
+    typeof storage.getVersioned !== "function" ||
+    typeof resolve !== "function"
+  ) {
+    throw new RecoveryError(
+      "INVALID_RESOURCE_BINDING",
+      "Project storage and resolve callbacks are required for mandatory Resource authorization.",
+    );
+  }
 
   const stateKey = "recovery-" + sha256Hex(JSON.stringify([storeId, projectId]));
-  const projects = storage && resolve ? workspace({ storeId, storage, authorize, resolve }) : null;
+  const projects = workspace({ storeId, storage, authorize, resolve });
 
   async function access(action) {
     if (await authorize(action, projectId) !== true) {
       throw new Error("Access denied");
     }
+  }
+
+  async function verifyResourceAccess(designRef) {
+    await projects.open(projectId, designRef);
   }
 
   function emptyState() {
@@ -450,9 +506,9 @@ export function projectRecovery(options) {
       projectId,
       writerGeneration: 0,
       latestConfirmed: null,
-      pending: null,
-      commitVersions: {},
-      receipts: {},
+      pending: Object.create(null),
+      commitVersions: Object.create(null),
+      receipts: Object.create(null),
     };
   }
 
@@ -474,15 +530,102 @@ export function projectRecovery(options) {
     ) {
       throw new RecoveryError("STATE_CORRUPT", "Independent recovery state is corrupted.");
     }
-    return { revision: row.revision ?? null, value: structuredClone(val) };
+    const pendingMap = normalizePendingMap(val.pending);
+    if (pendingMap === null) {
+      throw new RecoveryError("STATE_CORRUPT", "Independent recovery pending state is corrupted.");
+    }
+    const cloned = structuredClone(val);
+    return {
+      revision: row.revision ?? null,
+      value: {
+        ...cloned,
+        pending: toNullProtoMap(normalizePendingMap(cloned.pending)),
+        commitVersions: toNullProtoMap(cloned.commitVersions),
+        receipts: toNullProtoMap(cloned.receipts),
+      },
+    };
   }
 
   async function writeState(expectedRevision, nextValue) {
-    const result = await stateStorage.compareAndSet(stateKey, expectedRevision, structuredClone(nextValue));
+    const serializable = {
+      ...nextValue,
+      pending: toNullProtoMap(nextValue.pending),
+      commitVersions: toNullProtoMap(nextValue.commitVersions),
+      receipts: toNullProtoMap(nextValue.receipts),
+    };
+    const result = await stateStorage.compareAndSet(stateKey, expectedRevision, structuredClone(serializable));
     if (!result || result.applied !== true) {
       return { applied: false, revision: null };
     }
     return { applied: true, revision: result.revision ?? null };
+  }
+
+  // Reconcile any pending write (keyed save, unkeyed save, rollback, or recovery
+  // fence) that already advanced cold history before final state CAS completed.
+  async function reconcilePending() {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const state = await readState();
+      const pendingKeys = Object.keys(state.value.pending);
+      if (pendingKeys.length === 0) return state;
+
+      const coldHead = await history.head();
+      const matched = coldHead ? getOwn(state.value.pending, coldHead) : undefined;
+      if (!matched) {
+        return state;
+      }
+
+      const verified = await history.open(coldHead);
+      if (!verified || verified.commit !== coldHead || manifestDigest(verified) !== matched.manifestDigest) {
+        throw new RecoveryError(
+          "COLD_HISTORY_MISMATCH",
+          `Pending cold history commit '${coldHead}' failed verification against expected manifest digest.`,
+        );
+      }
+
+      const confirmedRecord = {
+        projectId,
+        commit: verified.commit,
+        previous: verified.previous,
+        manifestDigest: matched.manifestDigest,
+        version: matched.version,
+        design: verified.design,
+        template: verified.template,
+        digest: verified.digest,
+        writerGeneration: matched.writerGeneration,
+        idempotencyKey: matched.idempotencyKey ?? null,
+        intentDigest: matched.intentDigest ?? null,
+        confirmedAt: now(),
+      };
+      if (matched.restoredFrom !== undefined && matched.restoredFrom !== null) {
+        confirmedRecord.restoredFrom = matched.restoredFrom;
+      }
+
+      const nextGeneration = Math.max(state.value.writerGeneration, matched.writerGeneration);
+      const nextReceipts = matched.idempotencyKey
+        ? setAndPruneMap(state.value.receipts, matched.idempotencyKey, confirmedRecord, MAX_RECEIPTS)
+        : state.value.receipts;
+
+      const nextState = {
+        ...state.value,
+        writerGeneration: nextGeneration,
+        latestConfirmed: confirmedRecord,
+        pending: Object.create(null),
+        commitVersions: setAndPruneMap(
+          state.value.commitVersions,
+          verified.commit,
+          matched.version,
+          MAX_COMMIT_VERSIONS,
+          verified.commit,
+        ),
+        receipts: nextReceipts,
+      };
+
+      const promoted = await writeState(state.revision, nextState);
+      if (promoted.applied) {
+        return { revision: promoted.revision, value: nextState };
+      }
+    }
+    return readState();
   }
 
   function formatStatus(val) {
@@ -496,14 +639,14 @@ export function projectRecovery(options) {
 
   async function status() {
     await access("view");
-    const { value } = await readState();
+    const { value } = await reconcilePending();
     return formatStatus(value);
   }
 
   async function lease() {
     await access("edit");
     for (let attempt = 0; attempt < 3; attempt++) {
-      const state = await readState();
+      const state = await reconcilePending();
       if (state.value.writerGeneration >= 1) {
         return formatStatus(state.value);
       }
@@ -642,13 +785,14 @@ export function projectRecovery(options) {
       expectedCommit: expectedCommit === undefined ? null : expectedCommit,
     });
 
-    const initial = await readState();
+    // Reconcile any previously advanced pending operation before inspecting
+    // receipts, generations, or head commits.
+    const initial = await reconcilePending();
     const currentState = initial.value;
 
-    // 1. Idempotent retry recovery (lost acknowledgement after confirmation,
-    //    or retry after crash between cold-history advance and finalization).
+    // 1. Idempotent retry recovery (own-property lookup + mandatory Resource check).
     if (idempotencyKey !== undefined) {
-      const existing = currentState.receipts[idempotencyKey];
+      const existing = getOwn(currentState.receipts, idempotencyKey);
       if (existing) {
         if (existing.intentDigest !== intentDigest || existing.writerGeneration !== writerGeneration) {
           throw new RecoveryError(
@@ -657,75 +801,8 @@ export function projectRecovery(options) {
           );
         }
         await access("edit");
-        if (projects) await projects.open(projectId, existing.design);
+        await verifyResourceAccess(existing.design);
         return freezeRecord(existing);
-      }
-
-      const pending = currentState.pending;
-      if (pending && pending.idempotencyKey === idempotencyKey) {
-        if (pending.intentDigest !== intentDigest || pending.writerGeneration !== writerGeneration) {
-          throw new RecoveryError(
-            "IDEMPOTENCY_CONFLICT",
-            `Idempotency key '${idempotencyKey}' does not match pending write parameters.`,
-          );
-        }
-        if (writerGeneration < currentState.writerGeneration) {
-          throw new RecoveryError("WRITER_GENERATION_RETIRED", "Writer generation retired. Reopen the project.");
-        }
-        if (writerGeneration !== currentState.writerGeneration) {
-          throw new RecoveryError("WRITER_GENERATION_INVALID", "Writer generation invalid. Reopen the project.");
-        }
-        const coldHead = await history.head();
-        if (coldHead === pending.commit) {
-          const verified = await history.open(pending.commit);
-          if (manifestDigest(verified) !== pending.manifestDigest) {
-            throw new RecoveryError(
-              "COLD_HISTORY_MISMATCH",
-              "Pending commit in cold history does not match expected manifest digest.",
-            );
-          }
-          await access("edit");
-          const confirmedRecord = {
-            projectId,
-            commit: verified.commit,
-            previous: verified.previous,
-            manifestDigest: pending.manifestDigest,
-            version: pending.version,
-            design: verified.design,
-            template: verified.template,
-            digest: verified.digest,
-            writerGeneration,
-            idempotencyKey,
-            intentDigest,
-            confirmedAt: now(),
-          };
-          const nextState = {
-            ...currentState,
-            latestConfirmed: confirmedRecord,
-            pending: null,
-            commitVersions: pruneMap(
-              { ...currentState.commitVersions, [verified.commit]: pending.version },
-              MAX_COMMIT_VERSIONS,
-              verified.commit,
-            ),
-            receipts: pruneMap(
-              { ...currentState.receipts, [idempotencyKey]: confirmedRecord },
-              MAX_RECEIPTS,
-            ),
-          };
-          const finalized = await writeState(initial.revision, nextState);
-          if (!finalized.applied) {
-            const latest = await readState();
-            if (latest.value.receipts[idempotencyKey]?.intentDigest === intentDigest) {
-              return freezeRecord(latest.value.receipts[idempotencyKey]);
-            }
-            if (writerGeneration < latest.value.writerGeneration) {
-              throw new RecoveryError("WRITER_GENERATION_RETIRED", "Writer generation retired. Reopen the project.");
-            }
-            throw new RecoveryError("CONCURRENT_MODIFICATION", "Recovery state changed concurrently.");
-          }
-          return freezeRecord(confirmedRecord);
-        }
       }
     }
 
@@ -797,7 +874,8 @@ export function projectRecovery(options) {
         idempotencyKey: idempotencyKey ?? null,
         intentDigest,
       };
-      const fenced = await writeState(fresh.revision, { ...fresh.value, pending: pendingEntry });
+      const nextPending = setAndPruneMap(fresh.value.pending, commit, pendingEntry, MAX_PENDING, commit);
+      const fenced = await writeState(fresh.revision, { ...fresh.value, pending: nextPending });
       if (!fenced.applied) {
         const raced = await readState();
         if (writerGeneration < raced.value.writerGeneration) {
@@ -813,18 +891,28 @@ export function projectRecovery(options) {
     try {
       saved = await history.save(ref, currentCommit, { beforeAdvance });
     } catch (error) {
-      // Clear unconfirmed pending fence on abort without touching latestConfirmed.
       if (fencedCommit) {
+        let stateAfterFail = null;
         try {
-          const afterFail = await readState();
+          stateAfterFail = await readState();
+          // Only clear our pending reservation if we positively confirm cold
+          // history did NOT advance; if outcome is uncertain, retain pending so
+          // reconcilePending() can resolve it cleanly on the next call.
+          const headAfter = await history.head().catch(() => undefined);
           if (
-            afterFail.value.writerGeneration === writerGeneration &&
-            afterFail.value.pending?.commit === fencedCommit
+            headAfter === currentCommit &&
+            getOwn(stateAfterFail.value.pending, fencedCommit)
           ) {
-            await writeState(afterFail.revision, { ...afterFail.value, pending: null });
+            await writeState(stateAfterFail.revision, {
+              ...stateAfterFail.value,
+              pending: deleteOwnKey(stateAfterFail.value.pending, fencedCommit),
+            });
           }
         } catch {
           // Best-effort cleanup only; latestConfirmed remains untouched.
+        }
+        if (stateAfterFail && writerGeneration < stateAfterFail.value.writerGeneration) {
+          throw new RecoveryError("WRITER_GENERATION_RETIRED", "Writer generation retired. Reopen the project.");
         }
       }
       throw error;
@@ -847,6 +935,16 @@ export function projectRecovery(options) {
     };
 
     const postAdvance = await readState();
+    if (
+      postAdvance.value.latestConfirmed?.commit === saved.commit &&
+      postAdvance.value.latestConfirmed?.manifestDigest === mDigest &&
+      postAdvance.value.latestConfirmed?.writerGeneration === writerGeneration
+    ) {
+      // Another caller already reconciled this exact committed advance.
+      await access("edit");
+      await verifyResourceAccess(postAdvance.value.latestConfirmed.design);
+      return freezeRecord(postAdvance.value.latestConfirmed);
+    }
     if (writerGeneration < postAdvance.value.writerGeneration) {
       throw new RecoveryError("WRITER_GENERATION_RETIRED", "Writer generation retired. Reopen the project.");
     }
@@ -862,14 +960,16 @@ export function projectRecovery(options) {
 
     const nextReceipts = idempotencyKey === undefined
       ? postAdvance.value.receipts
-      : pruneMap({ ...postAdvance.value.receipts, [idempotencyKey]: confirmedRecord }, MAX_RECEIPTS);
+      : setAndPruneMap(postAdvance.value.receipts, idempotencyKey, confirmedRecord, MAX_RECEIPTS);
 
     const nextState = {
       ...postAdvance.value,
       latestConfirmed: confirmedRecord,
-      pending: null,
-      commitVersions: pruneMap(
-        { ...postAdvance.value.commitVersions, [saved.commit]: nextVersion },
+      pending: Object.create(null),
+      commitVersions: setAndPruneMap(
+        postAdvance.value.commitVersions,
+        saved.commit,
+        nextVersion,
         MAX_COMMIT_VERSIONS,
         saved.commit,
       ),
@@ -879,6 +979,15 @@ export function projectRecovery(options) {
     const finalized = await writeState(postAdvance.revision, nextState);
     if (!finalized.applied) {
       const raced = await readState();
+      if (
+        raced.value.latestConfirmed?.commit === saved.commit &&
+        raced.value.latestConfirmed?.manifestDigest === mDigest &&
+        raced.value.latestConfirmed?.writerGeneration === writerGeneration
+      ) {
+        await access("edit");
+        await verifyResourceAccess(raced.value.latestConfirmed.design);
+        return freezeRecord(raced.value.latestConfirmed);
+      }
       if (writerGeneration < raced.value.writerGeneration) {
         throw new RecoveryError("WRITER_GENERATION_RETIRED", "Writer generation retired. Reopen the project.");
       }
@@ -905,7 +1014,8 @@ export function projectRecovery(options) {
 
     await access("edit");
 
-    const state = await readState();
+    // Reconcile any advanced pending commit before checking receipts or head.
+    const state = await reconcilePending();
     const current = state.value;
 
     const intentDigest = sha256Hex({
@@ -914,17 +1024,19 @@ export function projectRecovery(options) {
       restoredVersion: restoredVersion ?? null,
     });
 
-    if (idempotencyKey !== undefined && current.receipts[idempotencyKey]) {
-      const existing = current.receipts[idempotencyKey];
-      if (existing.intentDigest !== intentDigest) {
-        throw new RecoveryError(
-          "IDEMPOTENCY_CONFLICT",
-          `Idempotency key '${idempotencyKey}' was already used with different rollback parameters.`,
-        );
+    if (idempotencyKey !== undefined) {
+      const existing = getOwn(current.receipts, idempotencyKey);
+      if (existing) {
+        if (existing.intentDigest !== intentDigest) {
+          throw new RecoveryError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key '${idempotencyKey}' was already used with different rollback parameters.`,
+          );
+        }
+        await access("edit");
+        await verifyResourceAccess(existing.design);
+        return freezeRecord(existing);
       }
-      await access("edit");
-      if (projects) await projects.open(projectId, existing.design);
-      return freezeRecord(existing);
     }
 
     if (!current.latestConfirmed) {
@@ -953,7 +1065,7 @@ export function projectRecovery(options) {
       );
     }
 
-    const recordedVersion = current.commitVersions[targetCommit];
+    const recordedVersion = getOwn(current.commitVersions, targetCommit);
     let versionToRestore;
     if (restoredVersion !== undefined) {
       if (recordedVersion !== undefined && recordedVersion !== restoredVersion) {
@@ -999,7 +1111,8 @@ export function projectRecovery(options) {
         idempotencyKey: idempotencyKey ?? null,
         intentDigest,
       };
-      const fenced = await writeState(fresh.revision, { ...fresh.value, pending: pendingEntry });
+      const nextPending = setAndPruneMap(fresh.value.pending, commit, pendingEntry, MAX_PENDING, commit);
+      const fenced = await writeState(fresh.revision, { ...fresh.value, pending: nextPending });
       if (!fenced.applied) {
         throw new RecoveryError("CONCURRENT_MODIFICATION", "Project state changed concurrently during rollback.");
       }
@@ -1008,21 +1121,29 @@ export function projectRecovery(options) {
 
     let saved;
     try {
-      // Deliberate rollback appends a NEW linear revision in cold history
-      // referencing the verified target design and pinned template.
+      // Deliberate rollback ALWAYS appends a NEW linear audit revision in cold
+      // history even when the rolled-back manifest matches the current head.
       saved = await history.save(target.design, currentHead, {
         template: target.template,
+        allowIdentical: true,
         beforeAdvance,
       });
     } catch (error) {
       if (fencedCommit) {
         try {
           const afterFail = await readState();
-          if (afterFail.value.pending?.commit === fencedCommit) {
-            await writeState(afterFail.revision, { ...afterFail.value, pending: null });
+          const headAfter = await history.head().catch(() => undefined);
+          if (
+            headAfter === currentHead &&
+            getOwn(afterFail.value.pending, fencedCommit)
+          ) {
+            await writeState(afterFail.revision, {
+              ...afterFail.value,
+              pending: deleteOwnKey(afterFail.value.pending, fencedCommit),
+            });
           }
         } catch {
-          // Best-effort cleanup only.
+          // Best-effort cleanup only; retain pending on uncertain outcome.
         }
       }
       throw error;
@@ -1046,21 +1167,32 @@ export function projectRecovery(options) {
     };
 
     const postAdvance = await readState();
+    if (
+      postAdvance.value.latestConfirmed?.commit === saved.commit &&
+      postAdvance.value.latestConfirmed?.restoredFrom === targetCommit &&
+      postAdvance.value.writerGeneration >= nextGeneration
+    ) {
+      await access("edit");
+      await verifyResourceAccess(postAdvance.value.latestConfirmed.design);
+      return freezeRecord(postAdvance.value.latestConfirmed);
+    }
     if (postAdvance.value.writerGeneration !== baseGeneration) {
       throw new RecoveryError("CONCURRENT_MODIFICATION", "Writer generation changed concurrently during rollback.");
     }
 
     const nextReceipts = idempotencyKey === undefined
       ? postAdvance.value.receipts
-      : pruneMap({ ...postAdvance.value.receipts, [idempotencyKey]: confirmedRecord }, MAX_RECEIPTS);
+      : setAndPruneMap(postAdvance.value.receipts, idempotencyKey, confirmedRecord, MAX_RECEIPTS);
 
     const nextState = {
       ...postAdvance.value,
       writerGeneration: nextGeneration,
       latestConfirmed: confirmedRecord,
-      pending: null,
-      commitVersions: pruneMap(
-        { ...postAdvance.value.commitVersions, [saved.commit]: versionToRestore },
+      pending: Object.create(null),
+      commitVersions: setAndPruneMap(
+        postAdvance.value.commitVersions,
+        saved.commit,
+        versionToRestore,
         MAX_COMMIT_VERSIONS,
         saved.commit,
       ),
@@ -1069,6 +1201,16 @@ export function projectRecovery(options) {
 
     const finalized = await writeState(postAdvance.revision, nextState);
     if (!finalized.applied) {
+      const raced = await readState();
+      if (
+        raced.value.latestConfirmed?.commit === saved.commit &&
+        raced.value.latestConfirmed?.restoredFrom === targetCommit &&
+        raced.value.writerGeneration >= nextGeneration
+      ) {
+        await access("edit");
+        await verifyResourceAccess(raced.value.latestConfirmed.design);
+        return freezeRecord(raced.value.latestConfirmed);
+      }
       throw new RecoveryError("CONCURRENT_MODIFICATION", "Recovery state changed concurrently during rollback.");
     }
 
@@ -1091,13 +1233,15 @@ export function projectRecovery(options) {
 
     await access("edit");
 
-    const state = await readState();
+    // 1. First reconcile any pending advance that already landed in cold history.
+    const state = await reconcilePending();
     const current = state.value;
     const latestConfirmed = current.latestConfirmed;
 
     let snapshotRejection = null;
     let source = "cold-history";
     let target;
+    let validatedSnapshot = false;
 
     if (snapshot !== undefined && snapshot !== null) {
       const verdict = await validateSnapshotCandidate(snapshot, {
@@ -1114,16 +1258,13 @@ export function projectRecovery(options) {
       });
 
       if (verdict.ok) {
-        if (projects) {
-          await projects.open(projectId, latestConfirmed.design);
-        }
+        // Mandatory current Resource authorization on snapshot fast-path.
+        await verifyResourceAccess(latestConfirmed.design);
         if (verifyColdHistoryOnSnapshot) {
           await verifyConfirmedColdCheckpoint(latestConfirmed);
         }
         await access("edit");
-        if (typeof applySnapshot === "function") {
-          target = await applySnapshot(snapshot, freezeRecord(latestConfirmed));
-        }
+        validatedSnapshot = true;
         source = "snapshot";
       } else {
         snapshotRejection = Object.freeze({
@@ -1141,44 +1282,172 @@ export function projectRecovery(options) {
           : "No confirmed save exists in independent recovery state or cold history.";
         throw new RecoveryError("COLD_HISTORY_INCOMPLETE", detail, { snapshotRejection });
       }
+      await verifyConfirmedColdCheckpoint(latestConfirmed);
+    }
 
-      const verifiedCold = await verifyConfirmedColdCheckpoint(latestConfirmed);
-      const checkpointForMaterialize = freezeRecord({
-        ...latestConfirmed,
-        commit: verifiedCold.commit,
-        previous: verifiedCold.previous,
-        design: verifiedCold.design,
-        template: verifiedCold.template,
-        digest: verifiedCold.digest,
-        manifestDigest: verifiedCold.manifestDigest,
-      });
+    // 2. If there are unresolved pending advances targeting latestConfirmed.commit,
+    //    atomically fence them in cold history BEFORE retiring the generation so a
+    //    paused save cannot advance Git after retirement and diverge from state.
+    const hasOutstandingPending = Object.keys(current.pending).length > 0;
+    const nextGeneration = current.writerGeneration + 1;
+    let effectiveRecord = latestConfirmed;
+    let expectedStateRevision = state.revision;
+    let stateToCommit = current;
 
+    if (hasOutstandingPending) {
+      const expectedHead = latestConfirmed.commit;
+      let fenceCommit = null;
+      const beforeFenceAdvance = async ({ commit, previous, record }) => {
+        await access("edit");
+        const fresh = await readState();
+        if (
+          fresh.value.writerGeneration !== current.writerGeneration ||
+          fresh.value.latestConfirmed?.commit !== expectedHead
+        ) {
+          throw new RecoveryError(
+            "CONCURRENT_MODIFICATION",
+            "Independent recovery state changed concurrently while fencing pending writes.",
+          );
+        }
+        const fencePending = {
+          op: "recover-fence",
+          commit,
+          previous,
+          manifestDigest: manifestDigest(record),
+          version: latestConfirmed.version,
+          design: record.design,
+          template: record.template,
+          digest: record.digest,
+          writerGeneration: nextGeneration,
+          idempotencyKey: null,
+          intentDigest: null,
+        };
+        const nextPending = setAndPruneMap(fresh.value.pending, commit, fencePending, MAX_PENDING, commit);
+        const fenced = await writeState(fresh.revision, { ...fresh.value, pending: nextPending });
+        if (!fenced.applied) {
+          throw new RecoveryError(
+            "CONCURRENT_MODIFICATION",
+            "Independent recovery state changed concurrently while fencing pending writes.",
+          );
+        }
+        fenceCommit = commit;
+      };
+
+      let fencedSaved;
+      try {
+        fencedSaved = await history.save(latestConfirmed.design, expectedHead, {
+          template: latestConfirmed.template,
+          allowIdentical: true,
+          beforeAdvance: beforeFenceAdvance,
+        });
+      } catch (error) {
+        if (fenceCommit) {
+          try {
+            const afterFail = await readState();
+            const headAfter = await history.head().catch(() => undefined);
+            if (headAfter === expectedHead && getOwn(afterFail.value.pending, fenceCommit)) {
+              await writeState(afterFail.revision, {
+                ...afterFail.value,
+                pending: deleteOwnKey(afterFail.value.pending, fenceCommit),
+              });
+            }
+          } catch {
+            // Best-effort cleanup only.
+          }
+        }
+        // If the outstanding save won the Git race before our fence landed,
+        // reconcile it so the completed advance is honored and never lost.
+        const reconciledAfterRace = await reconcilePending();
+        if (reconciledAfterRace.value.latestConfirmed?.commit !== expectedHead) {
+          throw new RecoveryError(
+            "CONCURRENT_MODIFICATION",
+            "An outstanding write committed before recovery could fence it. Retry recovery.",
+          );
+        }
+        throw error;
+      }
+
+      const postFence = await readState();
+      if (
+        postFence.value.latestConfirmed?.commit === fencedSaved.commit &&
+        postFence.value.writerGeneration >= nextGeneration
+      ) {
+        effectiveRecord = postFence.value.latestConfirmed;
+        expectedStateRevision = null;
+        stateToCommit = postFence.value;
+      } else {
+        if (
+          postFence.value.writerGeneration !== current.writerGeneration ||
+          postFence.value.latestConfirmed?.commit !== expectedHead
+        ) {
+          throw new RecoveryError(
+            "CONCURRENT_MODIFICATION",
+            "Independent recovery state changed concurrently during recovery.",
+          );
+        }
+        effectiveRecord = {
+          ...latestConfirmed,
+          commit: fencedSaved.commit,
+          previous: fencedSaved.previous,
+          manifestDigest: manifestDigest(fencedSaved),
+          design: fencedSaved.design,
+          template: fencedSaved.template,
+          digest: fencedSaved.digest,
+        };
+        expectedStateRevision = postFence.revision;
+        stateToCommit = postFence.value;
+      }
+    }
+
+    // 3. Apply snapshot or materialize verified cold checkpoint into an empty target
+    //    only after Resource authorization and any pending-advance fence succeeded.
+    const checkpointResult = freezeRecord(effectiveRecord);
+    if (validatedSnapshot) {
+      await access("edit");
+      await verifyResourceAccess(effectiveRecord.design);
+      if (typeof applySnapshot === "function") {
+        target = await applySnapshot(snapshot, checkpointResult);
+      }
+    } else {
       const emptyTarget = typeof createEmptyTarget === "function" ? await createEmptyTarget() : undefined;
       target = typeof materialize === "function"
-        ? await materialize(checkpointForMaterialize, emptyTarget)
+        ? await materialize(checkpointResult, emptyTarget)
         : emptyTarget;
     }
 
-    await access("edit");
-    const nextGeneration = current.writerGeneration + 1;
-    const nextState = {
-      ...current,
-      writerGeneration: nextGeneration,
-      pending: null,
-    };
-    const bumped = await writeState(state.revision, nextState);
-    if (!bumped.applied) {
-      throw new RecoveryError(
-        "CONCURRENT_MODIFICATION",
-        "Independent recovery state changed concurrently during recovery. Retry recovery.",
-      );
+    // 4. Atomically bump writerGeneration (unless already promoted by reconciliation).
+    if (expectedStateRevision !== null) {
+      await access("edit");
+      const nextCommitVersions = effectiveRecord.commit === latestConfirmed.commit
+        ? stateToCommit.commitVersions
+        : setAndPruneMap(
+            stateToCommit.commitVersions,
+            effectiveRecord.commit,
+            effectiveRecord.version,
+            MAX_COMMIT_VERSIONS,
+            effectiveRecord.commit,
+          );
+      const nextState = {
+        ...stateToCommit,
+        writerGeneration: nextGeneration,
+        latestConfirmed: effectiveRecord,
+        pending: Object.create(null),
+        commitVersions: nextCommitVersions,
+      };
+      const bumped = await writeState(expectedStateRevision, nextState);
+      if (!bumped.applied) {
+        throw new RecoveryError(
+          "CONCURRENT_MODIFICATION",
+          "Independent recovery state changed concurrently during recovery. Retry recovery.",
+        );
+      }
     }
 
     return Object.freeze({
       source,
       writerGeneration: nextGeneration,
       retiredBefore: nextGeneration,
-      checkpoint: freezeRecord(latestConfirmed),
+      checkpoint: checkpointResult,
       snapshotRejection,
       target,
     });

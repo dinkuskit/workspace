@@ -61,11 +61,12 @@ export function checkpoints(options, backend) {
   async function save(input, expected, saveOptions = {}) {
     if (expected !== null) oid(expected);
     await access("edit");
+    const allowIdentical = saveOptions.allowIdentical === true;
     const pinnedTemplate = saveOptions.template === undefined ? undefined : oid(saveOptions.template);
     const data = await manifest(input, pinnedTemplate);
     const text = JSON.stringify(data);
     const current = await head();
-    if (current && (await backend.read(current)).text === text) {
+    if (!allowIdentical && current && (await backend.read(current)).text === text) {
       // An acknowledgement can be lost. Identical retries do not append.
       await access("edit");
       return read(current);
@@ -89,7 +90,11 @@ export function checkpoints(options, backend) {
     } catch (error) {
       const winner = await head();
       if (!winner || winner === current) throw error;
-      check((await backend.read(winner)).text === text, "History changed. Reopen the project.");
+      if (allowIdentical) {
+        check(winner === confirmed.commit, "History changed. Reopen the project.");
+      } else {
+        check((await backend.read(winner)).text === text, "History changed. Reopen the project.");
+      }
       await access("edit");
       return read(winner);
     }

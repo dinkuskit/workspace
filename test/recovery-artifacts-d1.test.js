@@ -440,7 +440,7 @@ test("workerd D1 + Artifacts enforces writer-generation rewind guard, rejects al
   assert.equal(staleAttack.status, 403);
   assert.equal(staleAttack.body.code, "WRITER_GENERATION_RETIRED");
 
-  // Reauthorized client with fresh generation succeeds.
+  // Reauthorized client with fresh generation succeeds using prototype-named idempotency key.
   const freshSave = await call(mf2, {
     op: "save",
     projectId,
@@ -449,13 +449,50 @@ test("workerd D1 + Artifacts enforces writer-generation rewind guard, rejects al
       writerGeneration: expectedGen,
       expectedVersion: 7,
       expectedCommit: rollbackReceipt.commit,
-      idempotencyKey: "d1-save-c",
+      idempotencyKey: "constructor",
     },
   });
   assert.equal(freshSave.status, 200);
   assert.equal(freshSave.body.saved.version, 8);
   assert.equal(freshSave.body.saved.writerGeneration, expectedGen);
   assert.equal(freshSave.body.saved.previous, rollbackReceipt.commit);
+
+  // Save dA at v9, then roll back to saveA (v7) even though head content matches dA!
+  const saveA9 = await call(mf2, {
+    op: "save",
+    projectId,
+    input: {
+      design: dA,
+      writerGeneration: expectedGen,
+      expectedVersion: 8,
+      nextVersion: 9,
+      expectedCommit: freshSave.body.saved.commit,
+      idempotencyKey: "toString",
+    },
+  });
+  assert.equal(saveA9.status, 200);
+  assert.equal(saveA9.body.saved.version, 9);
+
+  const sameContentRb = await call(mf2, {
+    op: "rollback",
+    projectId,
+    input: { targetCommit: saveA.commit, idempotencyKey: "__proto__" },
+  });
+  assert.equal(sameContentRb.status, 200);
+  expectedGen++;
+  assert.notEqual(sameContentRb.body.rolled.commit, saveA9.body.saved.commit);
+  assert.equal(sameContentRb.body.rolled.previous, saveA9.body.saved.commit);
+  assert.equal(sameContentRb.body.rolled.version, 7);
+  assert.equal(sameContentRb.body.rolled.writerGeneration, expectedGen);
+
+  // Replaying "__proto__" rollback key returns the exact same receipt cleanly.
+  const replayProtoRb = await call(mf2, {
+    op: "rollback",
+    projectId,
+    input: { targetCommit: saveA.commit, idempotencyKey: "__proto__" },
+  });
+  assert.equal(replayProtoRb.status, 200);
+  assert.deepEqual(replayProtoRb.body.rolled, sameContentRb.body.rolled);
 
   // Revoked actor denied on recover & save.
   await call(mf2, { op: "revoke", targetActor: "jon" });
@@ -468,10 +505,10 @@ test("workerd D1 + Artifacts enforces writer-generation rewind guard, rejects al
     projectId,
     actorId: "jon",
     input: {
-      design: dA,
+      design: dB,
       writerGeneration: expectedGen,
-      expectedVersion: 8,
-      expectedCommit: freshSave.body.saved.commit,
+      expectedVersion: 7,
+      expectedCommit: sameContentRb.body.rolled.commit,
     },
   });
   assert.equal(deniedSave.status, 403);
