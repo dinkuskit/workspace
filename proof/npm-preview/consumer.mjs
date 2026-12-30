@@ -9,6 +9,13 @@ import {
   withArtifactsHistory,
 } from "@dinkuskit/workspace/artifacts";
 import { mountProjects, mountSavedDesign } from "@dinkuskit/workspace/projects";
+import {
+  RecoveryError,
+  createSnapshotCandidate,
+  manifestDigest,
+  projectRecovery,
+  validateSnapshotCandidate,
+} from "@dinkuskit/workspace/recovery";
 
 for (const fn of [
   workspace,
@@ -19,6 +26,11 @@ for (const fn of [
   withArtifactsHistory,
   mountProjects,
   mountSavedDesign,
+  RecoveryError,
+  createSnapshotCandidate,
+  manifestDigest,
+  projectRecovery,
+  validateSnapshotCandidate,
 ]) {
   assert.equal(typeof fn, "function");
 }

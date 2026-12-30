@@ -20,14 +20,16 @@
     "src/checkpoints.js",
     "src/history.js",
     "src/projects.js",
-    "src/projects.css"
+    "src/projects.css",
+    "src/recovery.js"
   ],
   "exports": {
     ".": "./src/index.js",
     "./artifacts": "./src/artifacts.js",
     "./history": "./src/history.js",
     "./projects": "./src/projects.js",
-    "./projects.css": "./src/projects.css"
+    "./projects.css": "./src/projects.css",
+    "./recovery": "./src/recovery.js"
   },
   "scripts": {
     "test": "node --test test/*.test.js",

@@ -105,6 +105,15 @@ Use the same `inspect`, expected head and retry rules as above. A save uses a sh
 
 `npm test` exercises the Worker and Artifacts locally, including simultaneous saves, retries, a restart, separate branches and revocation. The [two-editor browser test](../test/canvas/README.md) also reopens the actual Canvas board. These checks cover small histories on the simulator. Deployed limits, billing, backup and recovery from storage loss remain untested.
 
+### Writer-generation guard and cold/snapshot recovery
+
+Restoring an older checkpoint can also restore an older version counter, which lets a stale tab pass a plain version check. Hosts that support resume or rollback can wrap `projectHistory` or `artifactsHistory` with `projectRecovery` from `@dinkuskit/workspace/recovery`, backed by an independent versioned `stateStorage` stored outside any restorable preview or snapshot state.
+
+- **Monotonic writer generation.** Every `recover` or deliberate `rollback` verifies the target state against the independently persisted latest confirmed checkpoint, assigns a strictly monotonic `writerGeneration`, and permanently retires all prior generations. Every `save` requires current edit authorization plus the active `(writerGeneration, expectedVersion)` and fences against concurrent retirement before advancing cold history.
+- **Linear rollback.** `rollback` verifies the target ancestor commit in cold history and appends a new linear revision under the fresh writer generation so audit history never rewrites or force-pushes.
+- **Snapshot validation and cold fallback.** `recover` evaluates an optional fast-resume snapshot candidate via `validateSnapshotCandidate` and rejects expired, corrupt/digest-mismatched, stale, wrong-store/wrong-project, or wrong-image snapshots. On any rejection it falls back deterministically to verified cold history into a fresh empty target and never seeds empty state silently. If cold history is incomplete or unverifiable, recovery fails closed with an explicit error while leaving the last good independent record untouched.
+- **Idempotent retries.** Supplying an `idempotencyKey` allows a retried save after a lost response or mid-save interruption to recover the exact confirmed receipt without creating a duplicate checkpoint while never acknowledging partial state.
+
 ## EmDash plugin
 
 [`plugin/`](../plugin) is a separate sandboxed plugin for EmDash 1.8.0 that runs without another app, Canvas, an assistant or a hosted service. It adds a **Projects** panel to entry editors across collections, including custom collections, and a **Projects** page to the admin.
@@ -160,6 +169,6 @@ See the [isolated install check](../proof/npm-preview/PROOF.md) to verify each p
 
 Install Git and use Node from `.nvmrc`. Run `npm ci --ignore-scripts`, `npx playwright install chromium` and `npm test`. The browser tests use disposable storage and an owner receipt double. They exercise an offline attempt, a lost link response, remounting on the phone and reopening on a laptop. Run `npm run model` with Java and `TLA2TOOLS_JAR` pointing at the verified TLC 1.7.4 jar from CI. The finite model explores membership, opening, revocation and unlinking in two projects. It checks that records survive and every open remains authorized.
 
-The history tests create disposable local Git repositories under `runs/`. They inspect actual trees and parent links, race two prepared saves, retry a lost acknowledgement and check revoked or missing resources. The bounded history model checks three advances, two editors and two versions with an atomic branch update. Authorization checks span separate systems and cannot be atomic with Git.
+The history tests create disposable local Git repositories under `runs/`. They inspect actual trees and parent links, race two prepared saves, retry a lost acknowledgement and check revoked or missing resources. The bounded history model checks three advances, two editors and two versions with an atomic branch update, and the bounded recovery model checks conflicting writers, rewind with generation bump, stale-generation rejection and lost-acknowledgement retries. Authorization checks span separate systems and cannot be atomic with Git.
 
 Read the [DinkusKit vision](https://github.com/dinkuskit/.github/blob/main/VISION.md).
