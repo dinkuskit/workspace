@@ -1274,3 +1274,140 @@ test("uncertain advance error retains pending metadata so subsequent recovery re
   assert.deepEqual(recovered.checkpoint.design, b);
   assert.equal(recovered.writerGeneration, 2);
 });
+
+test("status and lease redact latestConfirmed when Design access is revoked or Design is unlinked", async () => {
+  const { bind, ws, projectId, baseInputs } = await fixture();
+  let allowResolve = true;
+  const editor = bind({ resolve: ref => allowResolve && baseInputs.resolve(ref) });
+
+  const initialLease = await editor.lease();
+  assert.equal(initialLease.latestConfirmed, null);
+  assert.equal(initialLease.latestConfirmedAccessible, true);
+
+  const saveA = await editor.save({
+    design: a,
+    writerGeneration: initialLease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+    idempotencyKey: "private-receipt-key-a",
+  });
+
+  // While accessible, status() and lease() expose latestConfirmed.
+  const openStatus = await editor.status();
+  const openLease = await editor.lease();
+  assert.equal(openStatus.latestConfirmedAccessible, true);
+  assert.deepEqual(openStatus.latestConfirmed, saveA);
+  assert.equal(openLease.latestConfirmedAccessible, true);
+  assert.deepEqual(openLease.latestConfirmed, saveA);
+
+  const assertRedacted = snapshot => {
+    assert.equal(snapshot.writerGeneration, 1);
+    assert.equal(snapshot.version, 7);
+    assert.equal(snapshot.latestConfirmed, null);
+    assert.equal(snapshot.latestConfirmedAccessible, false);
+    const serialized = JSON.stringify(snapshot);
+    assert.doesNotMatch(serialized, new RegExp(saveA.design.revision));
+    assert.doesNotMatch(serialized, new RegExp(saveA.template));
+    assert.doesNotMatch(serialized, new RegExp(saveA.digest));
+    assert.doesNotMatch(serialized, /private-receipt-key-a/);
+  };
+
+  // 1. Revoke Design visibility (resolve returns false while project access stays true).
+  allowResolve = false;
+  assertRedacted(await editor.status());
+  assertRedacted(await editor.lease());
+
+  // 2. Restore resolve, then unlink Design A from the project.
+  allowResolve = true;
+  await ws.remove(projectId, a);
+  assertRedacted(await editor.status());
+  assertRedacted(await editor.lease());
+
+  // 3. Re-linking restores latestConfirmed visibility cleanly.
+  await ws.add(projectId, a);
+  const restoredStatus = await editor.status();
+  const restoredLease = await editor.lease();
+  assert.equal(restoredStatus.latestConfirmedAccessible, true);
+  assert.deepEqual(restoredStatus.latestConfirmed, saveA);
+  assert.equal(restoredLease.latestConfirmedAccessible, true);
+  assert.deepEqual(restoredLease.latestConfirmed, saveA);
+});
+
+test("identical-content save with new version and idempotencyKey records new receipt and enforces conflict", async () => {
+  const { bind } = await fixture();
+  const editor = bind();
+  const lease = await editor.lease();
+
+  // Save Design A at generation 1, version 7, key "save-a".
+  const saveA7 = await editor.save({
+    design: a,
+    writerGeneration: lease.writerGeneration,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+    idempotencyKey: "save-a",
+  });
+  assert.equal(saveA7.version, 7);
+  assert.equal(saveA7.idempotencyKey, "save-a");
+
+  // Submit SAME Design A with expectedVersion 7, nextVersion 8, key "save-b".
+  const saveA8 = await editor.save({
+    design: a,
+    writerGeneration: 1,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: saveA7.commit,
+    idempotencyKey: "save-b",
+  });
+  assert.equal(saveA8.version, 8);
+  assert.equal(saveA8.idempotencyKey, "save-b");
+  assert.equal(saveA8.commit, saveA7.commit);
+  assert.equal((await editor.status()).version, 8);
+
+  // Lost-response retry with "save-b" returns the exact version 8 receipt.
+  const retryB = await editor.save({
+    design: a,
+    writerGeneration: 1,
+    expectedVersion: 7,
+    nextVersion: 8,
+    expectedCommit: saveA7.commit,
+    idempotencyKey: "save-b",
+  });
+  assert.deepEqual(retryB, saveA8);
+
+  // Original "save-a" receipt remains intact at version 7.
+  const retryA = await editor.save({
+    design: a,
+    writerGeneration: 1,
+    expectedVersion: 0,
+    nextVersion: 7,
+    expectedCommit: null,
+    idempotencyKey: "save-a",
+  });
+  assert.deepEqual(retryA, saveA7);
+
+  // Reusing "save-b" for a different request throws IDEMPOTENCY_CONFLICT.
+  await assert.rejects(
+    editor.save({
+      design: b,
+      writerGeneration: 1,
+      expectedVersion: 7,
+      nextVersion: 8,
+      expectedCommit: saveA7.commit,
+      idempotencyKey: "save-b",
+    }),
+    err => err instanceof RecoveryError && err.code === "IDEMPOTENCY_CONFLICT",
+  );
+  await assert.rejects(
+    editor.save({
+      design: a,
+      writerGeneration: 1,
+      expectedVersion: 8,
+      nextVersion: 9,
+      expectedCommit: saveA8.commit,
+      idempotencyKey: "save-b",
+    }),
+    err => err instanceof RecoveryError && err.code === "IDEMPOTENCY_CONFLICT",
+  );
+});

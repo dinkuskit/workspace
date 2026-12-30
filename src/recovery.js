@@ -628,12 +628,32 @@ export function projectRecovery(options) {
     return readState();
   }
 
-  function formatStatus(val) {
+  async function formatStatus(val) {
+    if (!val.latestConfirmed) {
+      return Object.freeze({
+        writerGeneration: val.writerGeneration,
+        version: 0,
+        commit: null,
+        latestConfirmed: null,
+        latestConfirmedAccessible: true,
+      });
+    }
+    let accessible = true;
+    try {
+      await verifyResourceAccess(val.latestConfirmed.design);
+    } catch (error) {
+      if (error.message === "Resource unavailable") {
+        accessible = false;
+      } else {
+        throw error;
+      }
+    }
     return Object.freeze({
       writerGeneration: val.writerGeneration,
-      version: val.latestConfirmed?.version ?? 0,
-      commit: val.latestConfirmed?.commit ?? null,
-      latestConfirmed: val.latestConfirmed ? freezeRecord(val.latestConfirmed) : null,
+      version: val.latestConfirmed.version,
+      commit: val.latestConfirmed.commit,
+      latestConfirmed: accessible ? freezeRecord(val.latestConfirmed) : null,
+      latestConfirmedAccessible: accessible,
     });
   }
 
@@ -934,13 +954,20 @@ export function projectRecovery(options) {
       confirmedAt: now(),
     };
 
+    const matchesConfirmedSaveIntent = record =>
+      Boolean(
+        record &&
+        record.commit === saved.commit &&
+        record.manifestDigest === mDigest &&
+        record.writerGeneration === writerGeneration &&
+        record.version === nextVersion &&
+        record.idempotencyKey === (idempotencyKey ?? null) &&
+        record.intentDigest === intentDigest,
+      );
+
     const postAdvance = await readState();
-    if (
-      postAdvance.value.latestConfirmed?.commit === saved.commit &&
-      postAdvance.value.latestConfirmed?.manifestDigest === mDigest &&
-      postAdvance.value.latestConfirmed?.writerGeneration === writerGeneration
-    ) {
-      // Another caller already reconciled this exact committed advance.
+    if (matchesConfirmedSaveIntent(postAdvance.value.latestConfirmed)) {
+      // Another caller already reconciled this exact committed write intent.
       await access("edit");
       await verifyResourceAccess(postAdvance.value.latestConfirmed.design);
       return freezeRecord(postAdvance.value.latestConfirmed);
@@ -979,14 +1006,16 @@ export function projectRecovery(options) {
     const finalized = await writeState(postAdvance.revision, nextState);
     if (!finalized.applied) {
       const raced = await readState();
-      if (
-        raced.value.latestConfirmed?.commit === saved.commit &&
-        raced.value.latestConfirmed?.manifestDigest === mDigest &&
-        raced.value.latestConfirmed?.writerGeneration === writerGeneration
-      ) {
+      const racedReceipt = idempotencyKey !== undefined
+        ? getOwn(raced.value.receipts, idempotencyKey)
+        : undefined;
+      const matchedRaced = matchesConfirmedSaveIntent(raced.value.latestConfirmed)
+        ? raced.value.latestConfirmed
+        : (matchesConfirmedSaveIntent(racedReceipt) ? racedReceipt : null);
+      if (matchedRaced) {
         await access("edit");
-        await verifyResourceAccess(raced.value.latestConfirmed.design);
-        return freezeRecord(raced.value.latestConfirmed);
+        await verifyResourceAccess(matchedRaced.design);
+        return freezeRecord(matchedRaced);
       }
       if (writerGeneration < raced.value.writerGeneration) {
         throw new RecoveryError("WRITER_GENERATION_RETIRED", "Writer generation retired. Reopen the project.");
@@ -1166,12 +1195,20 @@ export function projectRecovery(options) {
       confirmedAt: now(),
     };
 
+    const matchesConfirmedRollbackIntent = record =>
+      Boolean(
+        record &&
+        record.commit === saved.commit &&
+        record.manifestDigest === mDigest &&
+        record.restoredFrom === targetCommit &&
+        record.version === versionToRestore &&
+        record.writerGeneration === nextGeneration &&
+        record.idempotencyKey === (idempotencyKey ?? null) &&
+        record.intentDigest === intentDigest,
+      );
+
     const postAdvance = await readState();
-    if (
-      postAdvance.value.latestConfirmed?.commit === saved.commit &&
-      postAdvance.value.latestConfirmed?.restoredFrom === targetCommit &&
-      postAdvance.value.writerGeneration >= nextGeneration
-    ) {
+    if (matchesConfirmedRollbackIntent(postAdvance.value.latestConfirmed)) {
       await access("edit");
       await verifyResourceAccess(postAdvance.value.latestConfirmed.design);
       return freezeRecord(postAdvance.value.latestConfirmed);
@@ -1202,14 +1239,16 @@ export function projectRecovery(options) {
     const finalized = await writeState(postAdvance.revision, nextState);
     if (!finalized.applied) {
       const raced = await readState();
-      if (
-        raced.value.latestConfirmed?.commit === saved.commit &&
-        raced.value.latestConfirmed?.restoredFrom === targetCommit &&
-        raced.value.writerGeneration >= nextGeneration
-      ) {
+      const racedReceipt = idempotencyKey !== undefined
+        ? getOwn(raced.value.receipts, idempotencyKey)
+        : undefined;
+      const matchedRaced = matchesConfirmedRollbackIntent(raced.value.latestConfirmed)
+        ? raced.value.latestConfirmed
+        : (matchesConfirmedRollbackIntent(racedReceipt) ? racedReceipt : null);
+      if (matchedRaced) {
         await access("edit");
-        await verifyResourceAccess(raced.value.latestConfirmed.design);
-        return freezeRecord(raced.value.latestConfirmed);
+        await verifyResourceAccess(matchedRaced.design);
+        return freezeRecord(matchedRaced);
       }
       throw new RecoveryError("CONCURRENT_MODIFICATION", "Recovery state changed concurrently during rollback.");
     }
