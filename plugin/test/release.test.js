@@ -77,13 +77,16 @@ test("actual archive is reproducible, exact, private and read-only; reject bad f
   await invalid(entries.slice(1));
   await invalid([...entries, entries[0]]);
   await invalid([...entries, { header: { name: "README.md" }, data: Buffer.from("extra") }]);
+  for (const dependency of ["react", "react-dom", "react/jsx-runtime", "@cloudflare/kumo"]) {
+    await invalid([{ ...entries[0], data: Buffer.from(`import "${dependency}";`) }, entries[1]]);
+  }
   for (const size of [120 * 1024 + 1, 128 * 1024 + 1, 256 * 1024 + 1]) {
     await invalid([{ ...entries[0], data: Buffer.alloc(size, 32) }, entries[1]]);
   }
   for (const change of [
     { id: "another" }, { version: "99.0.0" }, { capabilities: ["content:write"] },
     { allowedHosts: ["example.org"] }, { declaredAccess: { content: { write: {} } } },
-    { routes: [] }, { routes: [{ name: "admin", public: true }] },
+    { mcp: { tools: [] } }, { routes: [] }, { routes: [{ name: "admin", public: true }] },
   ]) {
     const manifest = { ...JSON.parse(Buffer.from(entries[1].data)), ...change };
     await invalid([entries[0], { ...entries[1], data: Buffer.from(JSON.stringify(manifest)) }]);

@@ -2,56 +2,30 @@ import type { Block, BlockResponse } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedPlugin, SandboxedRouteContext } from "emdash/plugin";
 import { z } from "zod";
 import { workspace } from "../../src/index.js";
-
-interface Design {
-  v: 1;
-  storeId: string;
-  owner: "canvas";
-  kind: "design";
-  id: string;
-  revision: string;
-}
-
-interface Project {
-  id: string;
-  name: string;
-  resources: Design[];
-}
+import { mcp, mcpRoutes } from "./mcp.ts";
+import {
+  COLLECTIONS_KEY, COLLECTION_SLUG, DEFAULT_COLLECTION, LOCALES_KEY, LOCALE_TAG, STORE,
+  design, membershipStorage, versionKey, type Design, type Project, type Version,
+} from "./projects.ts";
 
 type CollectionMap = Record<string, string>;
 type LocaleMap = Record<string, string>;
-type Version = Pick<Design, "id" | "revision">;
 type EditorEntry = { id: string; collection: string; locale?: string | null };
 type CurrentEntry = Awaited<ReturnType<NonNullable<PluginContext["content"]>["get"]>>;
 
-const DEFAULT_COLLECTION = "pages";
-const COLLECTION_SLUG = /^[a-zA-Z0-9_-]{1,64}$/;
 const FIELD_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-const LOCALE_TAG = /^[a-zA-Z0-9_-]{1,35}$/;
 const COVER_KEY_RE = /(?:^|_|-)(?:cover|poster|image|photo|thumbnail|thumb|hero|banner|plate|artwork|media)(?:$|_|-)/i;
 const IMAGE_PATH_RE = /\.(?:avif|gif|jpe?g|png|svg|webp)(?:[?#].*)?$/i;
 const MEDIA_SHAPE_KEYS = ["src", "previewUrl", "filename", "mimeType", "width", "height", "alt", "darkVariant"];
-// A plugin's storage already belongs to one EmDash site.
-const STORE = "site";
-// Separate keys outside the v1 Resource record so existing projects keep their
-// exact six-field Design shape and missing keys safely default to "pages" / unrecorded locale.
-const COLLECTIONS_KEY = "collections";
-const LOCALES_KEY = "locales";
 const MAX_INSPECT_FIELDS = 20;
 const MAX_COVER_CANDIDATES = 12;
 const MAX_FIELD_CHARS = 240;
-
-const design = (id: string, revision: string): Design =>
-  ({ v: 1, storeId: STORE, owner: "canvas", kind: "design", id, revision });
 
 const isCollectionSlug = (value: unknown): value is string =>
   typeof value === "string" && COLLECTION_SLUG.test(value);
 const isLocaleTag = (value: unknown): value is string =>
   typeof value === "string" && LOCALE_TAG.test(value);
 
-// Entry IDs are local to a collection. Each published revision has its own
-// EmDash ID and neither part of the Resource identity can contain a colon.
-const versionKey = (ref: Version) => `${ref.id}:${ref.revision}`;
 const collectionOf = (map: CollectionMap, ref: Version) => map[versionKey(ref)] ?? DEFAULT_COLLECTION;
 const localeOf = (locales: LocaleMap, ref: Version): string | null => locales[versionKey(ref)] ?? null;
 const matchesEntry = (map: CollectionMap, locales: LocaleMap, ref: Version, entry: EditorEntry) => {
@@ -151,7 +125,7 @@ const revisionOf = (ctx: PluginContext, collection: string, ref: Version) =>
 function projects(ctx: PluginContext, map: CollectionMap) {
   return workspace({
     storeId: STORE,
-    storage: ctx.storage.projects!,
+    storage: membershipStorage(ctx),
     // EmDash checked this person's content:edit_any permission before the route
     // ran. Every editor shares the site's projects.
     authorize: async () => true,
@@ -773,7 +747,9 @@ async function overview(route: SandboxedRouteContext, ctx: PluginContext): Promi
 }
 
 const plugin: SandboxedPlugin = {
+  mcp,
   routes: {
+    ...mcpRoutes,
     admin: { public: false, permission: "content:edit_any", methods: ["POST"], handler: overview },
     "editor/panel": { public: false, permission: "content:edit_any", methods: ["POST"], handler: editorPanel },
   },

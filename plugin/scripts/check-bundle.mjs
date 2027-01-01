@@ -23,6 +23,7 @@ export async function inspect(bytes, { slug, version }) {
     assert.equal(header.type, "file");
     assert.ok(data.length > 0 && data.length <= budget, `${header.name}: ${data.length} bytes outside 120 KiB budget`);
   }
+  assert.doesNotMatch(Buffer.from(entries[0].data).toString(), /\breact(?:-dom)?\b|@cloudflare\/kumo/i);
   const manifest = JSON.parse(Buffer.from(entries[1].data));
   assert.equal(manifest.id, slug);
   assert.equal(manifest.version, version);
@@ -31,9 +32,24 @@ export async function inspect(bytes, { slug, version }) {
   assert.deepEqual(manifest.allowedHosts, []);
   assert.deepEqual(manifest.hooks, []);
   assert.deepEqual(manifest.storage, { projects: { indexes: [] } });
-  assert.deepEqual(manifest.routes, ["admin", "editor/panel"].map(name => ({
-    name, methods: ["POST"], public: false, permission: "content:edit_any",
-  })));
+  const tools = [
+    ["workspace_projects_list", "mcp/projects/list", false],
+    ["workspace_project_show", "mcp/project/show", false],
+    ["workspace_share_finding", "mcp/share/finding", false],
+    ["workspace_project_create", "mcp/project/create", true],
+    ["workspace_project_archive", "mcp/project/archive", true],
+  ].map(([name, route, destructive]) => ({
+    name, route, destructive, permission: destructive ? "plugins:manage" : "content:edit_any",
+  }));
+  assert.deepEqual(manifest.mcp.tools.map(({ name, route, permission, destructive, inputSchema }) => {
+    assert.equal(inputSchema.type, "object");
+    assert.equal(inputSchema.additionalProperties, false);
+    return { name, route, permission, destructive };
+  }), tools);
+  const post = (name, permission = "content:edit_any") => ({ name, methods: ["POST"], public: false, permission });
+  assert.deepEqual(manifest.routes, [
+    ...tools.map(tool => post(tool.route, tool.permission)), post("admin"), post("editor/panel"),
+  ]);
   return entries;
 }
 
