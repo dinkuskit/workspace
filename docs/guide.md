@@ -130,7 +130,59 @@ npx playwright install chromium
 npm test
 ```
 
-The test builds a **local bundle** once. It verifies that the archive contains exactly the site's backend and manifest, checks both private routes and the two read capabilities, and runs Chromium against disposable EmDash with SQLite and workerd. It checks restart, permission loss and recovery, a production build, and removal. To try it locally, add the default export of `plugin/dist/index.mjs` to `sandboxed` in your EmDash config, with `sandboxRunner` set as in [`plugin/test/site/astro.config.mjs`](../plugin/test/site/astro.config.mjs). This does not test installation from the live Registry.
+The test builds a **local bundle** once. It verifies that the archive contains exactly the site's backend and manifest, checks the private UI and MCP routes and the two read capabilities, and runs Chromium against disposable EmDash with SQLite and workerd. It checks restart, permission loss and recovery, a production build, and removal. To try it locally, add the default export of `plugin/dist/index.mjs` to `sandboxed` in your EmDash config, with `sandboxRunner` set as in [`plugin/test/site/astro.config.mjs`](../plugin/test/site/astro.config.mjs). This does not test installation from the live Registry.
+
+### Native MCP tools
+
+Enable Workspace tools in EmDash only after reviewing their declarations. Use a
+user-bound bearer token scoped to `mcp:tools:dinkus-workspace` at
+`/_emdash/api/mcp`. EmDash prefixes the names below with `dinkus-workspace__`.
+The private POST routes also check the authenticated caller. The existing editor
+UI is separate: enabling tools is not required for ordinary project work.
+
+- **Editor or Administrator:** `workspace_projects_list` returns active project
+  IDs and the index `revision`. Supply `name` for an exact match. Project names
+  and entry fields are arbitrary text and are never returned. Pass `projectId`
+  to `workspace_project_show` for pinned and published revision IDs and states
+  (`match`, `different`, `unpublished`). An inaccessible, mismatched or missing
+  record returns only `unavailable`, never a replacement draft. Pass `nextOffset`
+  as `offset` until null. Restart if the index revision changes between pages.
+- **Proposal only:** `workspace_share_finding` takes `projectId`, `collection`,
+  `entryId`, the exact live `revision`, a `finding` (`review`, `reference` or
+  `follow-up`) and an explicit `audience` of `site-editors`. It saves only a
+  pending proposal under `proposal:<proposalId>` and previews who would see the
+  link. It cannot accept chat text, notify anyone, link an entry or grant access.
+  There is no automatic approval or apply path. A person must review the audience
+  and recheck access, project and version before linking from the editor.
+- **Administrator only:** `workspace_project_create` takes `name` and
+  `workspace_project_archive` takes `projectId`. Archive removes the project
+  from active views but retains its links and leaves owner records untouched.
+  Both require `expectedRevision` from list (`null` for an absent index), a
+  unique `idempotencyKey` and `approval`. The index, archives and receipts are
+  committed in one conditional write. Retry a lost response with the same inputs;
+  on conflict reload and review a new request. Do not reuse keys for other actions.
+
+**Approval contract.** MCP administration is disabled by default. A trusted
+operator must provision the `approval` row in the site's `projects` collection
+with `{storeId, publicKey}`: a unique stable store identifier and the 32-byte
+Ed25519 public key in lowercase hex. Use a separate key pair per store. Keep the
+private key outside EmDash, the agent and the repository. No tool provisions a
+key or signs requests. The independent signer must authenticate the human,
+check their authority and show the exact store, actor, operation, revision and
+target for explicit confirmation. Sign the UTF-8 bytes of `JSON.stringify` of
+this ordered array, without the EmDash tool prefix:
+
+```js
+["workspace/v1", pluginId, storeId, actorId, toolName, expectedRevision,
+ idempotencyKey, target, issuedAt, expiresAt]
+```
+
+`actorId` is the authenticated caller's EmDash ID; `target` is the exact name
+for create or project ID for archive. Send `approval: {issuedAt, expiresAt,
+signature}` with integer Unix milliseconds, a positive lifetime of at most five
+minutes and a lowercase hex Ed25519 signature. Expired approvals require another
+human review. A new time window for the identical request can recover the same
+receipt. The signer is not bundled with Workspace.
 
 ## Releasing Workspace
 

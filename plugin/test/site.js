@@ -73,10 +73,10 @@ export function pluginRows(data) {
 }
 
 /** Change the sole synthetic user's role, never the page or plugin data. */
-export function setEditorAccess(data, allowed) {
+export function setRole(data, role) {
   const db = new DatabaseSync(`${data}/site.db`);
   try {
-    const { changes } = db.prepare("UPDATE users SET role = ?").run(allowed ? 50 : 10);
+    const { changes } = db.prepare("UPDATE users SET role = ?").run(role);
     if (changes !== 1) throw new Error("Expected one disposable user");
   } finally {
     db.close();
@@ -88,6 +88,18 @@ export function forgetRevision(data, id) {
   const db = new DatabaseSync(`${data}/site.db`);
   try {
     db.prepare("DELETE FROM revisions WHERE id = ?").run(id);
+  } finally {
+    db.close();
+  }
+}
+
+/** Provision only the public verifier in this disposable database. */
+export function provisionReviewer(data, config) {
+  const db = new DatabaseSync(`${data}/site.db`);
+  try {
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO _plugin_storage (plugin_id, collection, id, data, revision, created_at, updated_at)
+      VALUES (?, 'projects', 'approval', ?, ?, ?, ?)`).run(workspace.id, JSON.stringify(config), crypto.randomUUID(), now, now);
   } finally {
     db.close();
   }

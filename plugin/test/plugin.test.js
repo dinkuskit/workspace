@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { chromium } from "@playwright/test";
 import workspace from "../dist/index.mjs";
-import { buildSite, contentRows, forgetRevision, freePort, pluginRows, setEditorAccess, startSite } from "./site.js";
+import { reviewer } from "./approval.js";
+import { buildSite, contentRows, forgetRevision, freePort, pluginRows, provisionReviewer, setRole, startSite } from "./site.js";
 
 // Inside the package so the built server resolves the package's dependencies.
 const runs = fileURLToPath(new URL("../.site/", import.meta.url));
@@ -102,6 +103,70 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     await page.getByRole("button", { name: "Close version view" }).click();
   });
 
+  await step("native MCP discovery, scoped dispatch, signed CAS and Editor HTTP denial in workerd", async () => {
+    const before = contentRows(data);
+    const api = `${site.url}/_emdash/api`;
+    const headers = { "X-EmDash-Request": "1" };
+    const tokenResponse = await page.request.post(`${api}/admin/api-tokens`, {
+      headers, data: { name: "Workspace test", scopes: [`mcp:tools:${workspace.id}`] },
+    });
+    assert.equal(tokenResponse.status(), 201);
+    const { data: { token, info } } = await tokenResponse.json();
+    const rpc = async (method, params) => {
+      const response = await fetch(`${api}/mcp`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      const message = JSON.parse(text.split("\n").find(line => line.startsWith("data: "))?.slice(6) ?? text);
+      assert.equal(message.error, undefined);
+      return message.result;
+    };
+    const tools = async () => (await rpc("tools/list", {})).tools.map(t => t.name).filter(n => n.startsWith(`${workspace.id}__`));
+    const call = async (name, args) => {
+      const result = await rpc("tools/call", { name: `${workspace.id}__workspace_${name}`, arguments: args });
+      assert.ok(!result.isError, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    assert.deepEqual(await tools(), []);
+    const consent = await page.request.put(`${api}/admin/plugins/${workspace.id}/mcp`, { headers, data: { enabled: true } });
+    assert.equal(consent.status(), 200);
+    assert.deepEqual((await tools()).sort(), workspace.mcp.tools.map(t => `${workspace.id}__${t.name}`).sort());
+    const { projects, revision } = await call("projects_list", {});
+    assert.equal(projects.length, 2);
+    const shown = await call("project_show", projects[0]);
+    assert.deepEqual(shown.resources, [{ collection: "pages", entryId: link.id, pinnedRevision: link.revision,
+      state: "different", publishedRevision: before.pages[0].live_revision_id }]);
+    const proposal = await call("share_finding", {
+      ...projects[0], collection: "pages", entryId: link.id, revision: before.pages[0].live_revision_id,
+      finding: "review", audience: "site-editors",
+    });
+    assert.equal(proposal.proposal.status, "pending");
+    const { config, approve } = reviewer();
+    const create = approve(info.userId, { name: "Test project", expectedRevision: revision, idempotencyKey: "create" });
+    assert.equal((await call("project_create", create)).error, "Not authorized");
+    provisionReviewer(data, config);
+    const created = await call("project_create", create);
+    assert.equal(created.ok, true);
+    assert.deepEqual(await call("project_create", create), created);
+    const archive = approve(info.userId, { projectId: created.projectId,
+      expectedRevision: (await call("projects_list", {})).revision, idempotencyKey: "archive" });
+    assert.deepEqual(await call("project_archive", archive), created);
+    assert.equal(saved().length, 2);
+    assert.deepEqual(contentRows(data), before);
+    setRole(data, 40);
+    await signIn();
+    for (const [operation, input] of [["create", create], ["archive", archive]]) {
+      const response = await page.request.post(`${api}/plugins/${workspace.id}/mcp/project/${operation}`, { headers, data: input });
+      assert.equal(response.status(), 403);
+    }
+    assert.equal((await call("projects_list", {})).projects.length, 2);
+    setRole(data, 50);
+    await signIn();
+  });
+
   await step("a same-slug custom collection entry keeps its own collection, fields and blank value", async () => {
     await openPanel("notes", "home");
     await button("Add published version").click();
@@ -124,7 +189,7 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
     const post = (route, data) => page.request.post(`${site.url}/_emdash/api/plugins/${workspace.id}/${route}`, {
       headers: { "X-EmDash-Request": "1" }, data,
     });
-    setEditorAccess(data, false);
+    setRole(data, 10);
     await restart({ workspace: true });
     await signIn();
     for (const route of ["admin", "editor/panel"]) {
@@ -141,7 +206,7 @@ test("Workspace in a real EmDash site", { timeout: 300_000 }, async t => {
       }
     }
     assert.deepEqual(saved(), projects);
-    setEditorAccess(data, true);
+    setRole(data, 50);
     await signIn();
     assert.equal((await post("admin", { type: "page_load" })).status(), 200);
     await openPanel();
